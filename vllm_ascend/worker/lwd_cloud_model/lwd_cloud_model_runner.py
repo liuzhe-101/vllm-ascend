@@ -1367,11 +1367,21 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         idx = [i for i in range(len(batch_req_ids)) if valid[i]]
         if not idx:
             return None
+        _t0 = time.monotonic()
         full_cover = all(valid[: len(batch_req_ids)])
         lg_sel = logits if full_cover else logits[idx]
         sm_sel = sampled[:, 0] if full_cover else sampled[idx][:, 0]
+        _t_sel = time.monotonic()
         ranks = [self._lwd_token_rank_encoder.encode(lg_sel, sm_sel)]
+        _t_enc = time.monotonic()
         hidden_packet = torch.cat([sample_hidden_states[i : i + 1] for i in idx])
+        lwd_logger.info(
+            "[Lwd][perf] pack-plain rows=%d select=%.2f encode=%.2f cat=%.2fms",
+            len(idx),
+            (_t_sel - _t0) * 1000,
+            (_t_enc - _t_sel) * 1000,
+            (time.monotonic() - _t_enc) * 1000,
+        )
         return LwdDownSelection(
             hidden_packet=hidden_packet,
             ranks=ranks,
@@ -1415,6 +1425,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         (the original sampled[i, :rows_i]); row_sel = global row number
         of each valid row."""
         seg_lens = [d + 1 for d in spec_decode_metadata.num_draft_tokens]
+        _t0 = time.monotonic()
         counts_all = (sampled != -1).sum(dim=1)
         seg_lens_np = np.asarray(seg_lens, dtype=np.int32)
         seg_starts = np.cumsum(seg_lens_np) - seg_lens_np
@@ -1429,6 +1440,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         req_idx_np = np.repeat(vidx_np, vlen_np)
         pos_idx_np = np.arange(n_rows, dtype=np.int64) - np.repeat(np.cumsum(vlen_np) - vlen_np, vlen_np)
         row_sel_np = np.repeat(starts_v, vlen_np) + pos_idx_np
+        _t_idx = time.monotonic()
         # All indices go through one pinned async H2D (a pageable
         # synchronous H2D would stall the main stream waiting for the
         # device to drain — the same lesson as seg_lens)
@@ -1446,12 +1458,22 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         else:
             lg_rows = logits[sel_d]
             hidden_packet = sample_hidden_states[sel_d]
+        _t_gather = time.monotonic()
         ranks = [self._lwd_token_rank_encoder.encode(lg_rows, sampled_rows)]
+        _t_enc = time.monotonic()
         # Stale sampled slots (requests the spec step skipped may retain
         # the previous spec step's tokens): accepted/ranks/seg_lens are
         # all capped by the actual hidden row count — the row count is
         # the ground truth of real sampling positions
         counts_dev = torch.minimum(counts_all[vidx_d], vlen_d).to(torch.int32)
+        lwd_logger.info(
+            "[Lwd][perf] pack-spec rows=%d idx=%.2f gather=%.2f encode=%.2f tail=%.2fms",
+            n_rows,
+            (_t_idx - _t0) * 1000,
+            (_t_gather - _t_idx) * 1000,
+            (_t_enc - _t_gather) * 1000,
+            (time.monotonic() - _t_enc) * 1000,
+        )
         return LwdDownSelection(
             hidden_packet=hidden_packet,
             ranks=ranks,
