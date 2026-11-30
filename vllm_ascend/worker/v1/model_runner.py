@@ -3194,63 +3194,33 @@ class NPUModelRunner(GPUModelRunner):
         # the sampled tokens back, because there's no direct communication
         # between the first-stage worker and the last-stage worker.
         req_ids = self.input_batch.req_ids
-        if self.use_async_scheduling:
-            # Async path: every live row writes the same one-element [-1]
-            # placeholder (real tokens land in
-            # _update_states_after_model_execute on the async stream). All
-            # writes are row-independent, so vectorize them: the per-row
-            # loop cost is pure Python/numpy indexing overhead that grows
-            # with the batch and shows up inside sample_tokens timing.
-            live = np.array(
-                [
-                    i
-                    for i in range(num_sampled_tokens)
-                    if i not in invalid_req_indices_set
-                ],
-                dtype=np.int64,
-            )
-            if live.size:
-                starts = self.input_batch.num_tokens_no_spec[live]
-                assert int(starts.max()) + 1 <= self.max_model_len, (
-                    "Sampled token IDs exceed the max model length. "
-                    f"Total number of tokens: {int(starts.max()) + 1} > "
-                    f"max_model_len {self.max_model_len}"
-                )
-                self.input_batch.token_ids_cpu[live, starts] = -1
-                self.input_batch.is_token_ids[live, starts] = True
-                self.input_batch.num_tokens_no_spec[live] = starts + 1
-                self.input_batch.num_tokens[live] = starts + 1
-                for req_idx in live.tolist():
-                    req_id = req_ids[req_idx]
-                    req_state = self.requests[req_id]
-                    req_state.output_token_ids.extend([-1])
-        else:
-            for req_idx in range(num_sampled_tokens):
+        for req_idx in range(num_sampled_tokens):
+            if self.use_async_scheduling:
+                sampled_ids = [-1] if req_idx not in invalid_req_indices_set else None
+            else:
                 sampled_ids = valid_sampled_token_ids[req_idx]
 
-                num_sampled_ids: int = len(sampled_ids) if sampled_ids else 0
+            num_sampled_ids: int = len(sampled_ids) if sampled_ids else 0
 
-                if not sampled_ids:
-                    continue
+            if not sampled_ids:
+                continue
 
-                start_idx = self.input_batch.num_tokens_no_spec[req_idx]
-                end_idx = start_idx + num_sampled_ids
-                assert end_idx <= self.max_model_len, (
-                    "Sampled token IDs exceed the max model length. "
-                    f"Total number of tokens: {end_idx} > max_model_len: "
-                    f"{self.max_model_len}"
-                )
+            start_idx = self.input_batch.num_tokens_no_spec[req_idx]
+            end_idx = start_idx + num_sampled_ids
+            assert end_idx <= self.max_model_len, (
+                "Sampled token IDs exceed the max model length. "
+                f"Total number of tokens: {end_idx} > max_model_len: "
+                f"{self.max_model_len}"
+            )
 
-                self.input_batch.token_ids_cpu[req_idx, start_idx:end_idx] = (
-                    sampled_ids
-                )
-                self.input_batch.is_token_ids[req_idx, start_idx:end_idx] = True
-                self.input_batch.num_tokens_no_spec[req_idx] = end_idx
-                self.input_batch.num_tokens[req_idx] = end_idx
+            self.input_batch.token_ids_cpu[req_idx, start_idx:end_idx] = sampled_ids
+            self.input_batch.is_token_ids[req_idx, start_idx:end_idx] = True
+            self.input_batch.num_tokens_no_spec[req_idx] = end_idx
+            self.input_batch.num_tokens[req_idx] = end_idx
 
-                req_id = req_ids[req_idx]
-                req_state = self.requests[req_id]
-                req_state.output_token_ids.extend(sampled_ids)
+            req_id = req_ids[req_idx]
+            req_state = self.requests[req_id]
+            req_state.output_token_ids.extend(sampled_ids)
 
         # logprobs_lists is already set above:
         # - max_gen_len == 1: logprobs_tensors.tolists() (no cu_num_tokens)
