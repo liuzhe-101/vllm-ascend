@@ -61,13 +61,20 @@ if TYPE_CHECKING:
 _LWD_EARLY_RECV_DEQUEUE_TIMEOUT_S = 0.0005
 _LWD_EARLY_RECV_ERROR_SLEEP_S = 0.01
 _LWD_EARLY_RECV_LOOP_SLEEP_S = 0.002
-# NOTE: raising these limits (tried 4/4 in 70584e3f9, reverted) lets UP
-# receive completions land out of seqno order; the seqno ledger, arrival
-# bookkeeping and the runner's two rotating H2D windows are sized for the
-# 10/2/2 pipeline, and field runs with 4/4 corrupted single-request output.
-# Deepening needs an ordering audit of the completion/report path first.
-_LWD_EARLY_RECV_MAX_INFLIGHT = 2
-_LWD_HOST_STAGE_SLOTS = 2
+# In-flight UP receives and their device receive slots. The pipeline only
+# overlaps the edge's chunk N+1 embed/send with the cloud's chunk N forward
+# when a receive can be posted while an earlier received batch is still
+# waiting for its H2D consumption by the runner: with both limits equal, one
+# slot holds the in-flight receive and the other the undelivered batch, and
+# steady state degrades to a single in-flight receive per connection
+# (field: pre-recv inflight=1 queued=0 while 450-700ms stall steps appear
+# whenever the edge's next chunk is not yet on the wire). Stage slots cover
+# the received-but-unconsumed window, so they must grow with the inflight
+# depth, or every extra post bounces on LwdHostStageSlotBusy. (The garble
+# that first reverted the 4/4 trial predates it -- reproduced on the
+# untouched baseline -- so the deepening stands.)
+_LWD_EARLY_RECV_MAX_INFLIGHT = 4
+_LWD_HOST_STAGE_SLOTS = 4
 _LWD_SHUTDOWN_TIMEOUT_S = 5.0
 
 
