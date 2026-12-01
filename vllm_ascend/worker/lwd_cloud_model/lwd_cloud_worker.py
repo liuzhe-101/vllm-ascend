@@ -61,13 +61,13 @@ if TYPE_CHECKING:
 _LWD_EARLY_RECV_DEQUEUE_TIMEOUT_S = 0.0005
 _LWD_EARLY_RECV_ERROR_SLEEP_S = 0.01
 _LWD_EARLY_RECV_LOOP_SLEEP_S = 0.002
-# Trial: deepen to 4/4 to overlap the edge's chunk N+1 embed/send with the
-# cloud's chunk N forward (field: at 2/2 steady state runs inflight=1
-# queued=0). Stage slots must cover the received-but-unconsumed window, so
-# both limits move together. The garble that first reverted this predates
-# the trial (reproduced on the untouched baseline).
-_LWD_EARLY_RECV_MAX_INFLIGHT = 4
-_LWD_HOST_STAGE_SLOTS = 4
+# NOTE: raising these limits (tried 4/4 in 70584e3f9, reverted) lets UP
+# receive completions land out of seqno order; the seqno ledger, arrival
+# bookkeeping and the runner's two rotating H2D windows are sized for the
+# 10/2/2 pipeline, and field runs with 4/4 corrupted single-request output.
+# Deepening needs an ordering audit of the completion/report path first.
+_LWD_EARLY_RECV_MAX_INFLIGHT = 2
+_LWD_HOST_STAGE_SLOTS = 2
 _LWD_SHUTDOWN_TIMEOUT_S = 5.0
 
 
