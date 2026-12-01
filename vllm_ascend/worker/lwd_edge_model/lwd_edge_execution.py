@@ -388,7 +388,7 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
         # tensor to land (network); lm_head = the vocabulary forward
         # (weight bandwidth); select = argsort name lookup (.item sync);
         # total = the whole edge tail
-        lwd_logger.debug(
+        lwd_logger.info(
             "[Lwd][perf] unembed seqno=%s post_recv=%.2f wait_tensor=%.2f "
             "lm_head=%.2f select=%.2f total=%.2fms reqs=%d",
             seqno,
