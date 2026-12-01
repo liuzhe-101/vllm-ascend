@@ -186,21 +186,22 @@ def test_inject_reuses_carried_index() -> None:
     assert "offsets[window.req_index]" in seg
 
 
-def test_meta_ready_handoff_to_output_thread() -> None:
-    runner = _RUNNER.read_text(encoding="utf-8")
+def test_down_meta_rides_the_frame_not_the_output() -> None:
     worker = _segment(_WORKER, "sample_tokens")
-    assert "note_lwd_meta_ready" not in runner
     collect = _segment(_RUNNER, "_lwd_collect_down_payload")
-    assert "ready_event = torch.npu.Event()" in collect
-    assert "ready_event.record()" in collect
-    # The worker only hands the device meta and per-connection ready events
-    # to the executor output thread; it must not block the compute path.
-    assert "stream.wait_event(ready_event)" not in worker
+    # The whole step meta travels inside the DOWN frame's int32 aux segment:
+    # no ready event, no fenced D2H, no meta on the output path at all.
+    assert "ready_event" not in collect
+    assert "stream.wait_event" not in collect
+    assert "lwd_meta_ready_events" not in worker
     assert "done.synchronize()" not in worker
-    device = worker.index("carrier = (meta_dev, seg_lens_host, req_ids, hidden.numel(), seqno, connection)")
-    carrier = worker.index("target.lwd_down_carriers = carriers")
-    event = worker.index("target.lwd_meta_ready_events = ready_events")
-    assert device < carrier < event
+    # The frame submit carries the aux tensor; the carrier stays host-only
+    # (req_ids, hidden numel, aux numel, seqno) so the output thread never
+    # waits on the sampler stream.
+    assert "aux_tensor=aux" in worker
+    carrier = worker.index("carriers.append((req_ids, hidden.numel(), aux.numel(), seqno))")
+    handoff = worker.index("target.lwd_down_carriers = carriers")
+    assert carrier < handoff
 
 
 def test_collect_split_and_payload_protocol() -> None:
@@ -211,9 +212,9 @@ def test_collect_split_and_payload_protocol() -> None:
     assert "def _lwd_stage_down_meta(" not in src
     orch = _segment(_RUNNER, "_lwd_collect_down_payload")
     payload = orch[orch.rindex("payloads.append(") :]
-    # Per-connection payload: (hidden, device meta, host segment lengths,
-    # ready event, req_ids), with req_ids filtered by the connection's mask.
-    for field in ("hidden_packet", "meta_dev", "seg_lens_host", "ready_event"):
+    # Per-connection payload: (hidden, int32 aux [ranks | seg lens],
+    # req_ids filtered by the connection's mask, connection).
+    for field in ("hidden_packet", "seg_dev", "aux"):
         assert field in payload
     assert "[r for i, r in enumerate(batch_req_ids) if group_valid[i]]" in payload
 
