@@ -700,28 +700,29 @@ class LwdCloudWorker(LwdWorkerBase):
         _t0 = time.monotonic()
         output = super().sample_tokens(grammar_output)
         _t_sample = time.monotonic()
-        # rank-replay DOWN: send the hidden packet and its int32 meta aux
-        # segment (channel-async, in-stream ordered). The ranks never touch
-        # the output path: the carrier is host-only, so this worker thread
-        # and the executor output thread never wait on the sampler stream.
+        # rank-replay DOWN: send the hidden packet (channel-async,
+        # in-stream ordered). The executor output thread harvests each
+        # connection's device meta behind its per-step ready event, keeping
+        # this worker thread free to prepare and execute subsequent steps.
         payloads = self.model_runner.take_lwd_pending_down_payload()
         if payloads:
             is_driver = get_tp_group().is_first_rank
             carriers = []
+            ready_events = {}
             for payload in payloads:
                 connection = payload.connection
                 hidden = payload.hidden
-                aux = payload.aux
+                meta_dev = payload.meta_dev
+                seg_lens_host = payload.seg_lens_host
+                ready_event = payload.ready_event
                 req_ids = payload.req_ids
                 seqno = self._lwd_next_down_seqno(connection)
                 if connection in self._lwd_early_recv_connections:
                     lwd_logger.info(
-                        "[Lwd][cloud-worker] DOWN send connection=%s seqno=%d "
-                        "numel=%d aux_numel=%d",
+                        "[Lwd][cloud-worker] DOWN send connection=%s seqno=%d numel=%d",
                         connection,
                         seqno,
                         hidden.numel(),
-                        aux.numel(),
                     )
                     lwd_get_data_plane().submit_send(
                         LwdTransferRequest(
@@ -732,7 +733,6 @@ class LwdCloudWorker(LwdWorkerBase):
                             edge_id=connection.edge_id,
                             cloud_id=connection.cloud_id,
                             tensor=hidden,
-                            aux_tensor=aux,
                             seqno=seqno,
                         )
                     )
@@ -740,11 +740,11 @@ class LwdCloudWorker(LwdWorkerBase):
                     # Every rank advances the same seqno, but only TP0 returns
                     # C2E metadata through the executor's single output rank.
                     continue
-                # Host-only carrier (req_ids, hidden numel, aux numel, seqno):
-                # the ranks ride the frame's aux segment, so the output path
-                # crosses the process boundary without a device tensor or a
-                # completion event to wait for.
-                carriers.append((req_ids, hidden.numel(), aux.numel(), seqno))
+                # The device meta and its ready event travel with the output;
+                # the executor output thread owns the fenced D2H harvest.
+                carrier = (meta_dev, seg_lens_host, req_ids, hidden.numel(), seqno, connection)
+                carriers.append(carrier)
+                ready_events[connection] = ready_event
                 lwd_logger.info(
                     "[Lwd][perf] cloud-step connection=%s seqno=%d sample=%.2f send=%.2f total=%.2fms rows=%d",
                     connection,
@@ -757,6 +757,9 @@ class LwdCloudWorker(LwdWorkerBase):
             if is_driver and output is not None:
                 target = output.get_model_runner_output() if isinstance(output, AsyncModelRunnerOutput) else output
                 target.lwd_down_carriers = carriers
+                # The events belong to this output generation and must be
+                # consumed before the output crosses the process boundary.
+                target.lwd_meta_ready_events = ready_events
         return output
 
     # ------------------------------------------------------------------ #

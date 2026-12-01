@@ -37,18 +37,16 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.lwd_base_model.lwd_worker_base import LwdWorkerBase
 
 
-def select_token_batch(logits: torch.Tensor, ranks: torch.Tensor) -> list[int]:
+def select_token_batch(logits: torch.Tensor, ranks: list[int]) -> list[int]:
     """Batched rank→token lookup: one sort, one D2H sync for all rows.
 
     logits [R,V] rows sorted together (NPU sorts rows in parallel);
     sorted_idx[i, ranks[i]] is the token id at rank ranks[i] for row i.
     Stable sorting preserves ascending token-ID order for equal logits.
-    `ranks` is the DOWN frame's device int32 aux segment (one rank per
-    row), so no host round trip is needed before the gather.
     """
     _, sorted_idx = torch.sort(logits, dim=-1, descending=True, stable=True)
-    row = torch.arange(ranks.numel(), device=logits.device)
-    return sorted_idx[row, ranks.long()].tolist()
+    row = torch.arange(len(ranks), device=logits.device)
+    return sorted_idx[row, torch.tensor(ranks, device=logits.device)].tolist()
 
 
 class LwdEdgeExecutionMixin(LwdStagingMixin):
@@ -339,8 +337,6 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
                 channel=LwdChannelType.DOWN,
                 op="recv",
                 num_elements=batch_meta.recv_num_elements,  # int = rows_total * hidden_size
-                aux_num_elements=batch_meta.aux_num_elements,  # int32 [ranks | seg_lens]
-                aux_dtype=torch.int32,
                 dp_idx=connection.dp_idx,
                 edge_id=connection.edge_id,
                 cloud_id=connection.cloud_id,
@@ -380,24 +376,12 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
         except Exception:  # noqa: BLE001
             pass
 
-        aux = result.aux_tensor
-        rows = hidden_states.shape[0]
-        if aux is not None and rows:
-            if aux.numel() < rows:
-                raise RuntimeError(
-                    "[LWD] DOWN aux segment shorter than hidden rows: "
-                    f"aux={aux.numel()} rows={rows} seqno={seqno}"
-                )
-            flat_ids = select_token_batch(logits, aux[:rows])
-            seg_lens = aux[rows:].tolist()
-        else:
-            flat_ids = []
-            seg_lens = []
+        flat_ids = select_token_batch(logits, [r for ranks in batch_meta.top_id_ths for r in ranks])
         sampled_token_ids = []
         off = 0
-        for accept, seg in zip(batch_meta.num_accept_tokens, seg_lens):
+        for accept, ranks in zip(batch_meta.num_accept_tokens, batch_meta.top_id_ths):
             sampled_token_ids.append(flat_ids[off : off + accept])
-            off += seg
+            off += len(ranks)
         _t_sel = time.monotonic()
         # [Lwd][perf] Temporary probes attributing single-request latency:
         # post_recv = posting the irecv; wait_tensor = waiting for the

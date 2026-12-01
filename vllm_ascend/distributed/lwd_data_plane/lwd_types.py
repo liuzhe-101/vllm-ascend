@@ -48,10 +48,9 @@ class LwdTransferRequest:
     channel: LwdChannelType
     op: Literal["send", "recv"]
     # Number of bf16 elements of the payload (UP: N*H, or N*(H+4*L*K)
-    # for V4 with L Hash layers and K experts per token; DOWN: R*H hidden
-    # rows — the c2e meta rides the int32 aux segment).  recv: used to
-    # allocate the exact-size buffer (HCCL P2P requires matching numel on
-    # both ends).
+    # for V4 with L Hash layers and K experts per token; DOWN:
+    # 32 + R*(H+3K)).  recv: used to allocate the exact-size buffer
+    # (HCCL P2P requires matching numel on both ends).
     num_elements: int
     # Connection this transfer belongs to. The three fields remain separate
     # for compatibility with the current vLLM batch metadata; new callers
@@ -71,14 +70,13 @@ class LwdTransferRequest:
     seqno: int | None = None
     # Explicit global peer rank; None -> the channel's configured peer.
     peer_rank: int | None = None
-    # Optional second payload of the SAME logical request (DOWN: the c2e
-    # meta segment, int32 [flat ranks | per-request seg lens], accompanying
-    # the step's hidden states).  Physically a second P2P issued right
-    # after the main one on the same channel (UCX: concatenated into the
-    # same wire frame), but sequencing stays at logical-request
-    # granularity: one seqno covers both frames, so skip/drain semantics
-    # are unchanged.  send: tensor; recv: None and ``aux_num_elements``
-    # sizes the exact buffer.
+    # Optional second payload of the SAME logical request (currently
+    # UP-only: mrope positions, int64 [n,3], accompanying an embeds chunk
+    # when the batch has mm data).  Physically a second P2P issued right
+    # after the main one on the same channel, but sequencing stays at
+    # logical-request granularity: one seqno covers both frames, so
+    # skip/drain semantics are unchanged.  send: tensor; recv: None and
+    # ``aux_num_elements`` sizes the exact buffer.
     #
     # Extension point: to add another payload kind, turn this group of
     # fields (aux_tensor / aux_num_elements / aux_dtype) into a

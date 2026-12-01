@@ -111,7 +111,7 @@ def test_plain_collector_uses_deterministic_ranking() -> None:
     )
     assert selection is not None
     assert selection.ranks[0].tolist() == [2, 0]
-    assert select_token_batch(logits, selection.ranks[0]) == [2, 0]
+    assert select_token_batch(logits, selection.ranks[0].tolist()) == [2, 0]
 
 
 def test_spec_collector_ranks_accepted_rows_and_masks_rejected_rows() -> None:
@@ -130,5 +130,6 @@ def test_spec_collector_ranks_accepted_rows_and_masks_rejected_rows() -> None:
     )
     assert selection is not None
     assert selection.ranks[0].tolist() == [1, 2, 0]
-    assert selection.seg_lens == [3]
-    assert select_token_batch(logits[:2], selection.ranks[0][:2]) == [1, 2]
+    assert selection.counts_dev is not None
+    assert selection.counts_dev.tolist() == [2]
+    assert select_token_batch(logits[:2], selection.ranks[0][:2].tolist()) == [1, 2]

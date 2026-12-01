@@ -94,13 +94,12 @@ class LwdUpWindow(NamedTuple):
 
 
 class LwdDownPayload(NamedTuple):
-    """One connection's DOWN output of a step (mirrors the V2 payload in
-    vllm.v1.worker.gpu.lwd.down_payload)."""
-
-    hidden: torch.Tensor
-    aux: torch.Tensor
-    req_ids: list[str]
     connection: ConnectionId
+    hidden: torch.Tensor
+    meta_dev: torch.Tensor
+    seg_lens_host: list[int] | None
+    ready_event: torch.npu.Event
+    req_ids: list[str]
 
 
 class LwdDownSelection(NamedTuple):
@@ -108,7 +107,8 @@ class LwdDownSelection(NamedTuple):
 
     hidden_packet: torch.Tensor
     ranks: list[torch.Tensor]
-    seg_lens: list[int] | None
+    counts_dev: torch.Tensor | None
+    seg_lens_host: list[int] | None
 
 
 class LwdCloudModelRunner(LwdBaseModelRunner):
@@ -1271,17 +1271,19 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         sampler_output: SamplerOutput,
     ) -> list[LwdDownPayload]:
         """Production DOWN collection (rank-replay): hidden packaging + global
-        ranks + segment lengths.
+        ranks + num_accepted.
 
         Orchestration: row selection / rank computation branches on spec
         vs non-spec (_lwd_pack_plain_down_rows / _lwd_pack_spec_down_rows).
-        The whole step meta stays on device and rides the DOWN frame's int32
-        aux segment `[ranks | seg_lens]` — no D2H, no ready event, no fenced
-        harvest in the executor output thread. Zero added synchronization on
-        the compute critical path; batch order/mask come from the
-        capture-time snapshot (guards against batch-queue overlap
-        reordering). Returns:
-          (hidden_packet, aux, req_ids, connection)
+        The step meta stays on device (no pinned D2H here — the side-stream
+        copy was not fenceable on this platform); a per-step ready event is
+        recorded on the main stream, and the fenced harvest (dedicated
+        stream + wait_event + same-stream done event) runs in the executor's
+        output thread, off this collect. Zero added synchronization on the
+        compute critical path; batch order/mask come from the capture-time
+        snapshot (guards against batch-queue overlap reordering).
+        Returns:
+          (hidden_packet, meta_dev, seg_lens_host, ready_event, req_ids)
         or None (no in-flight requests this step).
         """
         _t0 = time.monotonic()
@@ -1318,12 +1320,16 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                 )
             if packed is None:
                 continue
-            hidden_packet, ranks_list, seg_lens = packed
-            if seg_lens is None:
-                seg_lens = [1] * sum(1 for i in range(len(batch_req_ids)) if group_valid[i])
-            seg_dev = torch.as_tensor(seg_lens, dtype=torch.int32, device=logits.device)
-            aux = torch.cat(ranks_list + [seg_dev])
+            hidden_packet, ranks_list, counts_dev, seg_lens_host = packed
+            if seg_lens_host is not None:
+                meta_dev = torch.cat(ranks_list + [counts_dev])
+            else:
+                n_req = sum(1 for i in range(len(batch_req_ids)) if group_valid[i])
+                counts_dev = torch.ones(n_req, dtype=torch.int32, device=logits.device)
+                meta_dev = torch.cat(ranks_list + [counts_dev, counts_dev])
             selection_done = time.monotonic()
+            ready_event = torch.npu.Event()
+            ready_event.record()
             lwd_logger.info(
                 "[Lwd][perf] collect connection=%s rows=%d rank=%.2f total=%.2fms",
                 connection,
@@ -1333,10 +1339,12 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             )
             payloads.append(
                 LwdDownPayload(
-                    hidden_packet,
-                    aux,
-                    [r for i, r in enumerate(batch_req_ids) if group_valid[i]],
                     connection,
+                    hidden_packet,
+                    meta_dev,
+                    seg_lens_host,
+                    ready_event,
+                    [r for i, r in enumerate(batch_req_ids) if group_valid[i]],
                 )
             )
         return payloads
@@ -1367,7 +1375,8 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         return LwdDownSelection(
             hidden_packet=hidden_packet,
             ranks=ranks,
-            seg_lens=None,
+            counts_dev=None,
+            seg_lens_host=None,
         )
 
     def _lwd_pack_spec_down_rows(
@@ -1391,17 +1400,22 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         runtime layout, matching the sample_hidden_states segment
         structure), NOT from
         scheduler_output.scheduled_spec_decode_tokens (scheduler input
-        that may disagree with what actually ran); seg_lens only include
-        valid requests so [ranks|seg_lens] stay length-aligned.
+        that may disagree with what actually ran). counts derive from
+        the same sampled tensor on-device (same source as ranks/rows,
+        naturally batch-position aligned); seg_lens/counts only include
+        valid requests so [ranks|counts|seg_lens] stay length-aligned.
         One host pass builds the indices, replacing the per-request
         device loop (the original issued ~6 small kernels per request
         and the rank segment grew past 20ms with concurrency; after
         vectorization the launch count is independent of N). Index
         semantics are bitwise-equivalent to the original loop:
+        vidx/vlen = valid request batch position / actual row count
+        (capped by total segment length, = the original rows_i);
         req_idx/pos_idx = per-row request position / in-segment offset
         (the original sampled[i, :rows_i]); row_sel = global row number
         of each valid row."""
         seg_lens = [d + 1 for d in spec_decode_metadata.num_draft_tokens]
+        counts_all = (sampled != -1).sum(dim=1)
         seg_lens_np = np.asarray(seg_lens, dtype=np.int32)
         seg_starts = np.cumsum(seg_lens_np) - seg_lens_np
         total_rows = sample_hidden_states.shape[0]
@@ -1418,9 +1432,12 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         # All indices go through one pinned async H2D (a pageable
         # synchronous H2D would stall the main stream waiting for the
         # device to drain — the same lesson as seg_lens)
-        buf = self._lwd_h2d_stage_i64(np.concatenate([req_idx_np, pos_idx_np, row_sel_np]))
+        buf = self._lwd_h2d_stage_i64(np.concatenate([req_idx_np, pos_idx_np, row_sel_np, vidx_np, vlen_np]))
+        n_valid = vidx_np.size
         req_d, pos_d = buf[:n_rows], buf[n_rows : 2 * n_rows]
         sel_d = buf[2 * n_rows : 3 * n_rows]
+        vidx_d = buf[3 * n_rows : 3 * n_rows + n_valid]
+        vlen_d = buf[3 * n_rows + n_valid :]
         sampled_rows = sampled[req_d, pos_d]
         if n_rows == total_rows:
             # All valid with no capping: rows are a contiguous prefix; skip the gather
@@ -1430,10 +1447,16 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             lg_rows = logits[sel_d]
             hidden_packet = sample_hidden_states[sel_d]
         ranks = [self._lwd_token_rank_encoder.encode(lg_rows, sampled_rows)]
+        # Stale sampled slots (requests the spec step skipped may retain
+        # the previous spec step's tokens): accepted/ranks/seg_lens are
+        # all capped by the actual hidden row count — the row count is
+        # the ground truth of real sampling positions
+        counts_dev = torch.minimum(counts_all[vidx_d], vlen_d).to(torch.int32)
         return LwdDownSelection(
             hidden_packet=hidden_packet,
             ranks=ranks,
-            seg_lens=vlen_np.tolist(),
+            counts_dev=counts_dev,
+            seg_lens_host=vlen_np.tolist(),
         )
 
     def _lwd_h2d_stage_i64(self, arr: np.ndarray) -> torch.Tensor:

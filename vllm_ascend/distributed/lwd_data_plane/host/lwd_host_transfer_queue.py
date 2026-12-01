@@ -15,11 +15,10 @@ on return) and posted with tag=seqno; the future is bound to a host
 completion event set from the lib IO thread.
 
 Recv path: the buffer allocation/validation contract matches the HCCL
-queue exactly (exact-size device buffer or the caller's recv_buffer; the
-aux segment rides the same frame behind the main payload); the posted
-recv's IO-thread callback submits H2D + descramble onto the channel
-stream, records the NPU event and binds the future — so ``done()``/
-``wait()`` semantics are identical to HCCL.
+queue exactly (exact-size device buffer or the caller's recv_buffer,
+aux only on UP); the posted recv's IO-thread callback submits H2D +
+descramble onto the channel stream, records the NPU event and binds the
+future — so ``done()``/``wait()`` semantics are identical to HCCL.
 """
 
 from __future__ import annotations
@@ -41,6 +40,7 @@ from vllm_ascend.distributed.lwd_data_plane.lwd_transfer_queue import (
     lwd_scramble_seed_for,
 )
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import (
+    LwdChannelType,
     LwdTransferRequest,
 )
 
@@ -121,6 +121,8 @@ class LwdHostTransferQueue(LwdTransferQueue):
         into: LwdTransferFuture | None,
     ) -> LwdTransferFuture:
         assert req.tensor is not None, "send requires tensor"
+        if self.channel_type is not LwdChannelType.UP and req.aux_tensor is not None:
+            raise RuntimeError("aux payload is only supported on the UP channel")
         # keepalive: the sender thread's task tuple holds the snapshot
         # tensors until its synchronous D2H completes; the future itself
         # needs no device-side keepalive (the staging block is owned by
@@ -151,9 +153,8 @@ class LwdHostTransferQueue(LwdTransferQueue):
         self._validate_stage_segments(req)
         aux_buffer = None
         if req.aux_num_elements > 0:
-            # Aux segment (DOWN c2e meta, int32): the io callback splits
-            # the frame by the announced sizes; the dtype is the request's
-            # aux_dtype.
+            if self.channel_type is not LwdChannelType.UP:
+                raise RuntimeError("aux payload is only supported on the UP channel")
             aux_buffer = torch.empty(
                 req.aux_num_elements,
                 dtype=req.aux_dtype or torch.int64,

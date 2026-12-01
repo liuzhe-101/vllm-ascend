@@ -445,13 +445,19 @@ class LwdTransferQueue:
         # edge -> cloud endpoint P2P, so it waits for the endpoint alone
         # instead of every cloud TP rank; the cloud endpoint then broadcasts
         # within the cloud TP group (see _post_recv). DOWN (cloud leader ->
-        # edge) is a single P2P. The aux frame (DOWN c2e meta: int32
-        # [ranks | seg lens]) is a second P2P op right after the main one
-        # under the same seqno, so skip/drain semantics are unchanged.
-        handles = [dist.isend(tensor.contiguous(), dst=peer, group=group)]
+        # edge) is a single P2P.
+        # The aux frame (mrope positions) is a second P2P op right after the
+        # main one under the same seqno, so skip/drain semantics are
+        # unchanged; the cloud runner broadcasts it within the cloud TP group
+        # at consume time as well (see lwd_cloud_model_runner).
+        if self.channel_type == LwdChannelType.UP:
+            handles = [dist.isend(tensor.contiguous(), dst=peer, group=group)]
+            if req.aux_tensor is not None:
+                handles.append(dist.isend(req.aux_tensor.contiguous(), dst=peer, group=group))
+            return handles
         if req.aux_tensor is not None:
-            handles.append(dist.isend(req.aux_tensor.contiguous(), dst=peer, group=group))
-        return handles
+            raise RuntimeError("aux payload is only supported on the UP channel")
+        return [dist.isend(tensor.contiguous(), dst=peer, group=group)]
 
     def _post_recv(self, req: LwdTransferRequest) -> tuple[torch.Tensor, torch.Tensor | None, list[Any]]:
         group = lwd_channels.lwd_get_channel_device_group(
@@ -484,10 +490,10 @@ class LwdTransferQueue:
             )
         self._validate_stage_segments(req)
         aux_buffer = None
-        if req.aux_num_elements > 0:
-            # Aux frame (DOWN c2e meta, int32): the numel must match the
-            # sender's exactly; the dtype is the request's aux_dtype
-            # (int32 for the DOWN meta segment).
+        if self.channel_type == LwdChannelType.UP and req.aux_num_elements > 0:
+            # aux frame size = num_tokens * 3 (mrope positions); the dtype is
+            # the request's aux_dtype (int64 by default), and the numel must
+            # match the sender's exactly.
             aux_buffer = torch.empty(
                 req.aux_num_elements,
                 dtype=req.aux_dtype or torch.int64,
@@ -501,6 +507,8 @@ class LwdTransferQueue:
                     dist.irecv(aux_buffer, src=peer, group=group),
                 ],
             )
+        if req.aux_num_elements > 0:
+            raise RuntimeError("aux payload is only supported on the UP channel")
         return buffer, None, [dist.irecv(buffer, src=peer, group=group)]
 
     def _bridge_and_record(self, handles: list[Any]):
