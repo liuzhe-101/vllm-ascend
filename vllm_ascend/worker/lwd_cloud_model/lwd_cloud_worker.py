@@ -746,7 +746,9 @@ class LwdCloudWorker(LwdWorkerBase):
                 carriers.append(carrier)
                 ready_events[connection] = ready_event
                 lwd_logger.info(
-                    "[Lwd][perf] cloud-step connection=%s seqno=%d sample=%.2f send=%.2f total=%.2fms rows=%d",
+                    "[Lwd][perf] cloud-step ts=%.3f connection=%s seqno=%d "
+                    "sample=%.2f send=%.2f total=%.2fms rows=%d",
+                    time.monotonic(),
                     connection,
                     seqno,
                     (_t_sample - _t0) * 1000,
