@@ -760,18 +760,23 @@ class LwdCloudWorker(LwdWorkerBase):
                 carrier = (meta_dev, seg_lens_host, req_ids, hidden.numel(), seqno, connection)
                 carriers.append(carrier)
                 ready_events[connection] = ready_event
+                # #region debug-point A:cloud-step
+                _t_cloud_step = time.monotonic()
                 lwd_logger.info(
                     "[Lwd][perf] cloud-step ts=%.3f connection=%s seqno=%d forward=%.2f "
-                    "sample=%.2f send=%.2f total=%.2fms rows=%d",
-                    time.monotonic(),
+                    "sample=%.2f send=%.2f total=%.2fms rows=%d req_ids=%s "
+                    "session=ucx-itl-degradation run=pre-fix h=A loc=cloud-worker-step",
+                    _t_cloud_step,
                     connection,
                     seqno,
                     self._lwd_forward_ms,
                     (_t_sample - _t0) * 1000,
-                    (time.monotonic() - _t_sample) * 1000,
-                    (time.monotonic() - _t0) * 1000,
+                    (_t_cloud_step - _t_sample) * 1000,
+                    (_t_cloud_step - _t0) * 1000,
                     hidden.shape[0],
+                    ",".join(map(str, req_ids)),
                 )
+                # #endregion
             if is_driver and output is not None:
                 target = output.get_model_runner_output() if isinstance(output, AsyncModelRunnerOutput) else output
                 target.lwd_down_carriers = carriers

@@ -20,6 +20,7 @@
 import copy
 import gc
 import logging
+import time
 from contextlib import AbstractContextManager, nullcontext
 from fnmatch import filter as fnmatch_filter
 from types import NoneType
@@ -50,6 +51,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandsha
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group
 from vllm.logger import logger
 from vllm.lora.request import LoRARequest
+from vllm.lwd_logger import lwd_logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
@@ -878,15 +880,24 @@ class NPUWorker(WorkerBase):
         self,
         scheduler_output: "SchedulerOutput",
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        # #region debug-point A:worker-forward-start
+        _t_worker_forward = time.monotonic()
+        # #endregion
         self.log_memory_stats()
         # enable msMonitor to monitor the performance of vllm-ascend
         if get_ascend_config().msmonitor_use_daemon:
             dp.step()
 
+        # #region debug-point A:pp-wait-start
+        _t_pp_wait = time.monotonic()
+        # #endregion
         if self._pp_send_work:
             for handle in self._pp_send_work:
                 handle.wait()
             self._pp_send_work = []
+        # #region debug-point A:pp-wait-done
+        _pp_wait_ms = (time.monotonic() - _t_pp_wait) * 1000
+        # #endregion
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
@@ -908,7 +919,33 @@ class NPUWorker(WorkerBase):
         if self.profiler is not None:
             self.profiler.step()
 
+        # #region debug-point A:runner-execute-start
+        _t_runner_execute = time.monotonic()
+        # #endregion
         output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        # #region debug-point A:worker-forward-summary
+        _t_runner_done = time.monotonic()
+        _setup_ms = (_t_pp_wait - _t_worker_forward) * 1000
+        _runner_execute_ms = (_t_runner_done - _t_runner_execute) * 1000
+        _to_runner_done_ms = (_t_runner_done - _t_worker_forward) * 1000
+        _other_ms = _to_runner_done_ms - _setup_ms - _pp_wait_ms - _runner_execute_ms
+        lwd_logger.info(
+            "[Lwd][perf][DEBUG] worker-forward ts=%.3f req_ids=%s reqs=%d "
+            "new_reqs=%d tokens=%d setup=%.2f pp_wait=%.2f other=%.2f "
+            "runner_execute=%.2f to_runner_done=%.2fms "
+            "session=ucx-itl-degradation run=pre-fix h=A loc=npu-worker-forward",
+            _t_runner_done,
+            ",".join(scheduler_output.num_scheduled_tokens),
+            len(scheduler_output.num_scheduled_tokens),
+            len(scheduler_output.scheduled_new_reqs),
+            scheduler_output.total_num_scheduled_tokens,
+            _setup_ms,
+            _pp_wait_ms,
+            _other_ms,
+            _runner_execute_ms,
+            _to_runner_done_ms,
+        )
+        # #endregion
         if self.use_v2_model_runner and self.model_runner.is_pooling_model and output is None:
             output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
