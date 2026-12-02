@@ -21,14 +21,18 @@ class LwdTokenRankEncoder:
             self.vocab_ids = torch.arange(
                 vocab_size,
                 device=logits.device,
-                dtype=torch.int64,
+                dtype=torch.int32,
             )
-        selected_ids = selected_ids.long()
+        selected_ids = selected_ids.to(torch.int32)
         valid = selected_ids != -1
         safe_ids = selected_ids.masked_fill(~valid, 0)
-        selected_logits = logits.gather(1, safe_ids.unsqueeze(1))
-        preceding = (logits > selected_logits) | (
-            (logits == selected_logits) & (self.vocab_ids < safe_ids.unsqueeze(1))
+        selected_logits = logits.gather(1, safe_ids.unsqueeze(1).to(torch.int64))
+        # Split the tie-break out of the `|` so each count becomes its own
+        # reduction (one fewer (rows, vocab) bool intermediate on device);
+        # int32 ids halve the index-comparison bandwidth. The two predicates
+        # are mutually exclusive, so the sums add up to the original rank.
+        ranks = (logits > selected_logits).sum(dim=1, dtype=torch.int32)
+        ranks += ((logits == selected_logits) & (self.vocab_ids < safe_ids.unsqueeze(1))).sum(
+            dim=1, dtype=torch.int32
         )
-        ranks = preceding.sum(dim=1, dtype=torch.int32)
         return ranks.masked_fill(~valid, 0)
