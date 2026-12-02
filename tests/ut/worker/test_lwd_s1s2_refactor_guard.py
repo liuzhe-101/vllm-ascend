@@ -193,14 +193,18 @@ def test_meta_ready_handoff_to_output_thread() -> None:
     collect = _segment(_RUNNER, "_lwd_collect_down_payload")
     assert "ready_event = torch.npu.Event()" in collect
     assert "ready_event.record()" in collect
-    # The worker only hands the device meta and per-connection ready events
-    # to the executor output thread; it must not block the compute path.
+    # The worker stages the meta D2H on the compute stream at payload-build
+    # time and hands the executor output thread the pinned buffer plus its
+    # copy event; the compute path never blocks on the harvest.
     assert "stream.wait_event(ready_event)" not in worker
     assert "done.synchronize()" not in worker
-    device = worker.index("carrier = (meta_dev, seg_lens_host, req_ids, hidden.numel(), seqno, connection)")
+    assert "_lwd_stage_meta_d2h(" in worker
+    staged = worker.index("carriers.append((buf, copy_done, n_meta, req_ids, hidden.numel(), seqno, connection))")
     carrier = worker.index("target.lwd_down_carriers = carriers")
-    event = worker.index("target.lwd_meta_ready_events = ready_events")
-    assert device < carrier < event
+    assert staged < carrier
+    # The staged copy must be submitted before the carrier leaves this thread.
+    stage_fn = worker.index("buf, copy_done, n_meta = self._lwd_stage_meta_d2h(")
+    assert stage_fn < staged < carrier
 
 
 def test_collect_split_and_payload_protocol() -> None:

@@ -716,20 +716,18 @@ class LwdCloudWorker(LwdWorkerBase):
         output = super().sample_tokens(grammar_output)
         _t_sample = time.monotonic()
         # rank-replay DOWN: send the hidden packet (channel-async,
-        # in-stream ordered). The executor output thread harvests each
-        # connection's device meta behind its per-step ready event, keeping
-        # this worker thread free to prepare and execute subsequent steps.
+        # in-stream ordered). The step meta's D2H is staged here on the
+        # compute stream (it drains with the step); the executor output
+        # thread only waits on the staged copy event and ships the buffer.
         payloads = self.model_runner.take_lwd_pending_down_payload()
         if payloads:
             is_driver = get_tp_group().is_first_rank
             carriers = []
-            ready_events = {}
             for payload in payloads:
                 connection = payload.connection
                 hidden = payload.hidden
                 meta_dev = payload.meta_dev
                 seg_lens_host = payload.seg_lens_host
-                ready_event = payload.ready_event
                 req_ids = payload.req_ids
                 seqno = self._lwd_next_down_seqno(connection)
                 if connection in self._lwd_early_recv_connections:
@@ -755,11 +753,10 @@ class LwdCloudWorker(LwdWorkerBase):
                     # Every rank advances the same seqno, but only TP0 returns
                     # C2E metadata through the executor's single output rank.
                     continue
-                # The device meta and its ready event travel with the output;
-                # the executor output thread owns the fenced D2H harvest.
-                carrier = (meta_dev, seg_lens_host, req_ids, hidden.numel(), seqno, connection)
-                carriers.append(carrier)
-                ready_events[connection] = ready_event
+                buf, copy_done, n_meta = self._lwd_stage_meta_d2h(
+                    meta_dev, seg_lens_host, connection
+                )
+                carriers.append((buf, copy_done, n_meta, req_ids, hidden.numel(), seqno, connection))
                 lwd_logger.info(
                     "[Lwd][perf] cloud-step ts=%.3f connection=%s seqno=%d forward=%.2f "
                     "sample=%.2f send=%.2f total=%.2fms rows=%d",
@@ -775,9 +772,6 @@ class LwdCloudWorker(LwdWorkerBase):
             if is_driver and output is not None:
                 target = output.get_model_runner_output() if isinstance(output, AsyncModelRunnerOutput) else output
                 target.lwd_down_carriers = carriers
-                # The events belong to this output generation and must be
-                # consumed before the output crosses the process boundary.
-                target.lwd_meta_ready_events = ready_events
         return output
 
     # ------------------------------------------------------------------ #
@@ -847,3 +841,38 @@ class LwdCloudWorker(LwdWorkerBase):
         seqno = self._lwd_down_next_seqno.get(connection, 0)
         self._lwd_down_next_seqno[connection] = seqno + 1
         return seqno
+
+    def _lwd_stage_meta_d2h(
+        self, meta_dev: torch.Tensor, seg_lens_host: list[int] | None, connection: ConnectionId
+    ) -> tuple[torch.Tensor, torch.npu.Event, int]:
+        """Stage the DOWN meta into a pinned host buffer on the CURRENT
+        (compute) stream.
+
+        The ranks D2H is queued right where the payload was built, so it
+        completes while the device drains the step anyway; the host segment
+        lengths are written straight into the pinned buffer (no device hop
+        needed). The executor output thread then only waits on the returned
+        event and slices the ready buffer — no side stream, no post-drain
+        copy. One pinned buffer per connection is safe to rotate: the next
+        step's copy is queued on the same stream behind this one, and the
+        output thread consumes this carrier well before the worker builds
+        the next.
+        """
+        n_dev = meta_dev.numel()
+        n_seg = len(seg_lens_host) if seg_lens_host is not None else 0
+        n_meta = n_dev + n_seg
+        buffers: dict[ConnectionId, torch.Tensor] = getattr(
+            self, "_lwd_meta_pinned_by_connection", {}
+        )
+        self._lwd_meta_pinned_by_connection = buffers
+        buf = buffers.get(connection)
+        if buf is None or buf.numel() < n_meta:
+            buf = buffers[connection] = torch.empty(
+                max(n_meta, 4096), dtype=torch.int32, pin_memory=True
+            )
+        buf[:n_dev].copy_(meta_dev, non_blocking=True)
+        if n_seg:
+            buf[n_dev:n_meta] = torch.as_tensor(seg_lens_host, dtype=torch.int32)
+        copy_done = torch.npu.Event()
+        copy_done.record()
+        return buf, copy_done, n_meta
