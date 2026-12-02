@@ -28,6 +28,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 from vllm.logger import logger
+from vllm.lwd_logger import lwd_logger
 
 from vllm_ascend.distributed.lwd_data_plane import lwd_channels
 from vllm_ascend.distributed.lwd_data_plane.lwd_transfer_future import LwdTransferFuture
@@ -526,7 +527,7 @@ class LwdTransferQueue:
         # posting the send/recv blocks the host (the lockstep criterion).
         # log_analyze_tools/lwd_backlog_probe.py (mm branch) parses this line,
         # including the LwdChannelType repr in ch=; keep the format.
-        logger.debug(
+        lwd_logger.debug(
             "[Lwd][perf] bridge-wait op=%s ch=%s dur=%.2fms",
             self.op,
             self.channel_type,
