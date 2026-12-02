@@ -18,6 +18,7 @@
 #
 
 import inspect
+import time
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -30,6 +31,7 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.logger import logger
+from vllm.lwd_logger import lwd_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -672,6 +674,9 @@ class NPUModelRunner(GPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
+        # #region debug-point A:npu-v2-execute-start
+        _debug_npu_v2_start = time.monotonic()
+        # #endregion
         self._cpp_execution_time_ms = None
         profiling_config = self.ascend_config.scheduler_config.profiling_chunk_config
         execution_start_time = _start_profiling_chunk_timing(
@@ -701,6 +706,9 @@ class NPUModelRunner(GPUModelRunner):
         forward_failed = True
         with dp_coordination_context:
             try:
+                # #region debug-point A:npu-v2-core-start
+                _debug_npu_v2_core_start = time.monotonic()
+                # #endregion
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -716,6 +724,9 @@ class NPUModelRunner(GPUModelRunner):
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
+        # #region debug-point A:npu-v2-core-done
+        _debug_npu_v2_core_done = time.monotonic()
+        # #endregion
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
@@ -762,6 +773,28 @@ class NPUModelRunner(GPUModelRunner):
             self.execute_model_state = state._replace(
                 input_batch=replace(state.input_batch, num_reqs=len(scheduler_output.num_scheduled_tokens))
             )
+        # #region debug-point A:npu-v2-execute-summary
+        if not dummy_run and not is_profile:
+            _debug_npu_v2_end = time.monotonic()
+            _debug_lwd_batch = getattr(scheduler_output, "lwd_batch", None)
+            _debug_npu_v2_seqno = _debug_lwd_batch.seqno if _debug_lwd_batch is not None else -1
+            _debug_npu_v2_core_ms = (_debug_npu_v2_core_done - _debug_npu_v2_core_start) * 1000
+            _debug_npu_v2_total_ms = (_debug_npu_v2_end - _debug_npu_v2_start) * 1000
+            lwd_logger.info(
+                "[Lwd][perf][DEBUG] v2-npu-execute ts=%.3f seqno=%d req_ids=%s "
+                "tokens=%d new_reqs=%d core_execute=%.2f npu_extra=%.2f "
+                "total=%.2fms session=ucx-itl-degradation run=pre-fix h=A "
+                "loc=ascend-v2-execute",
+                _debug_npu_v2_end,
+                _debug_npu_v2_seqno,
+                ",".join(scheduler_output.num_scheduled_tokens),
+                scheduler_output.total_num_scheduled_tokens,
+                len(scheduler_output.scheduled_new_reqs),
+                _debug_npu_v2_core_ms,
+                _debug_npu_v2_total_ms - _debug_npu_v2_core_ms,
+                _debug_npu_v2_total_ms,
+            )
+        # #endregion
         return output
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:

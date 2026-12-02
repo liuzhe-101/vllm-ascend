@@ -97,6 +97,10 @@ class LwdTransferRequest:
     # recv: optional segmented D2H destinations. Each tuple contains a pinned
     # host view, a flat source element offset, and the number of elements.
     stage_segments: list[tuple[Any, int, int]] | None = None
+    # #region debug-point B:request-correlation
+    # Observation-only request correlation; never serialized into UCX payload.
+    debug_req_ids: tuple[str, ...] = ()
+    # #endregion
 
     @property
     def connection(self) -> ConnectionId:
