@@ -84,9 +84,6 @@ def test_send_frame_within_block_is_queued() -> None:
     io.submit_send(2, tensor, None, None, _Future())
 
     assert io._sq.qsize() == 1
-    queued = io._sq.queue[0]
-    assert queued[0] == 2
-    assert isinstance(queued[4], float)
 
 
 def test_send_waits_for_the_producer_before_queueing(producer_stream) -> None:

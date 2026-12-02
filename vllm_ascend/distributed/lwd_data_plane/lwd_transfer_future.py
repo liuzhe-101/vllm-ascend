@@ -53,9 +53,6 @@ class LwdTransferFuture:
         self._lock = threading.Lock()
         self._done_cond = threading.Condition(self._lock)
         self._finalized = False
-        # #region debug-point C:h2d-device-marker
-        self._debug_h2d_start_event: torch.npu.Event | None = None
-        # #endregion
 
     # ------------------------------------------------------------------ #
     # Deferred (out-of-order sequenced) support                           #
