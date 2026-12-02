@@ -76,6 +76,7 @@ class LwdCloudWorker(LwdWorkerBase):
         self.model_config.enable_prompt_embeds = True
         super().init_device()
         self._lwd_down_next_seqno: dict[ConnectionId, int] = {}
+        self._lwd_forward_ms = 0.0
         self._init_lwd_early_recv_state()
         if self.use_v2_model_runner:
             from vllm_ascend.worker.lwd_cloud_model.v2.model_runner import (
@@ -690,6 +691,20 @@ class LwdCloudWorker(LwdWorkerBase):
         with self._early_recv_lock:
             self._early_recv_report_pending.extend(remaining)
 
+    def execute_model(
+        self,
+        scheduler_output: SchedulerOutput,
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        # Time the forward separately: it is the dominant ITL term and the
+        # only one still missing from the [Lwd][perf] cloud-step budget.
+        # Separating it from sample/send lets a single-request rerun test
+        # whether device (shared-HCCL) lockstep slows the forward itself or
+        # only the data-plane transfer.
+        _t = time.monotonic()
+        output = super().execute_model(scheduler_output)
+        self._lwd_forward_ms = (time.monotonic() - _t) * 1000
+        return output
+
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: GrammarOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         _t0 = time.monotonic()
@@ -741,9 +756,10 @@ class LwdCloudWorker(LwdWorkerBase):
                 carriers.append(carrier)
                 ready_events[connection] = ready_event
                 lwd_logger.info(
-                    "[Lwd][perf] cloud-step connection=%s seqno=%d sample=%.2f send=%.2f total=%.2fms rows=%d",
+                    "[Lwd][perf] cloud-step connection=%s seqno=%d forward=%.2f sample=%.2f send=%.2f total=%.2fms rows=%d",
                     connection,
                     seqno,
+                    self._lwd_forward_ms,
                     (_t_sample - _t0) * 1000,
                     (time.monotonic() - _t_sample) * 1000,
                     (time.monotonic() - _t0) * 1000,
