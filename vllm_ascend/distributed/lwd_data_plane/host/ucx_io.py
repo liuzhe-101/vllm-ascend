@@ -292,7 +292,7 @@ class LwdNpuUcxChannelIo:
             self._skip_armed.clear()
 
     # ------------------------------------------------------------------ #
-    # Send: pool block (try-acquire + park) -> direct D2H -> ch.send    #
+    # Send: pool block (acquire_staging) -> direct D2H -> ch.send        #
     # ------------------------------------------------------------------ #
     def _sender_loop(self) -> None:
         while True:
@@ -328,27 +328,12 @@ class LwdNpuUcxChannelIo:
             self._raise_if_frame_too_large(seqno, tensor, aux_tensor)
             return
         # Library-pool staging block (pool depth = in-flight cap, i.e.
-        # backpressure). The sender thread NEVER sleeps in a 0.05s poll
-        # loop here: when the pool is empty it parks on the one-shot
-        # waiter fed by the send-completion callback, so the task simply
-        # waits its turn off-CPU (a full pool no longer burns a thread
-        # and the submit path stays non-blocking for the worker).
+        # backpressure; blocks until one frees — the completion callback
+        # releases it back; registration/rcache handled by the library).
         # #region debug-point B:staging-start
         _t_staging_start = time.monotonic()
         # #endregion
-        stg = self._ch.try_acquire_staging()
-        if stg is None:
-            waiter = self._ch.register_staging_waiter()
-            try:
-                while True:
-                    if self._stopped:
-                        raise RuntimeError(f"[lwd-ucx] {self.tag}: staged send aborted (shutdown)")
-                    stg = self._ch.try_acquire_staging()
-                    if stg is not None:
-                        break
-                    waiter.get(block=True)
-            finally:
-                self._ch.deregister_staging_waiter(waiter)
+        stg = self._ch.acquire_staging()
         # #region debug-point B:staging-acquired
         _t_staging_done = time.monotonic()
         # #endregion

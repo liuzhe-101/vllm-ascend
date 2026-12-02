@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import queue
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -121,14 +120,3 @@ def test_early_frame_capacity_is_passed_to_the_transport(monkeypatch) -> None:
     ucx_io.LwdNpuUcxChannelIo(ucx_io.LwdChannelType.UP, object(), config)
 
     assert captured["early_max"] == 4096
-
-
-def test_send_thread_never_polls_a_full_pool() -> None:
-    """The send thread parks on the staging waiter; it must not call the
-    blocking acquire_staging (whose 0.05s poll loop stalled the worker's
-    submit path under a full pool)."""
-    source = Path(ucx_io.__file__).read_text(encoding="utf-8")
-    send_segment = source[source.index("def _sender_loop") : source.index("def _send_done")]
-    assert "try_acquire_staging()" in send_segment
-    assert "acquire_staging()" not in send_segment.replace("try_acquire_staging()", "")
-    assert "register_staging_waiter()" in send_segment
