@@ -81,6 +81,7 @@ class LwdCloudWorker(LwdWorkerBase):
         self.model_config.enable_prompt_embeds = True
         super().init_device()
         self._lwd_down_next_seqno: dict[ConnectionId, int] = {}
+        self._lwd_forward_ms = 0.0
         self._init_lwd_early_recv_state()
         if self.use_v2_model_runner:
             from vllm_ascend.worker.lwd_cloud_model.v2.model_runner import (
@@ -699,11 +700,21 @@ class LwdCloudWorker(LwdWorkerBase):
         self,
         scheduler_output: SchedulerOutput,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        return super().execute_model(scheduler_output)
+        # Time the forward separately: it is the dominant ITL term and the
+        # only one still missing from the [Lwd][perf] cloud-step budget.
+        # Separating it from sample/send lets a single-request rerun test
+        # whether device (shared-HCCL) lockstep slows the forward itself or
+        # only the data-plane transfer.
+        _t = time.monotonic()
+        output = super().execute_model(scheduler_output)
+        self._lwd_forward_ms = (time.monotonic() - _t) * 1000
+        return output
 
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: GrammarOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        _t0 = time.monotonic()
         output = super().sample_tokens(grammar_output)
+        _t_sample = time.monotonic()
         # rank-replay DOWN: send the hidden packet (channel-async,
         # in-stream ordered). The step meta's D2H is staged here on the
         # compute stream (it drains with the step); the executor output
@@ -746,6 +757,18 @@ class LwdCloudWorker(LwdWorkerBase):
                     meta_dev, seg_lens_host, connection
                 )
                 carriers.append((buf, copy_done, n_meta, req_ids, hidden.numel(), seqno, connection))
+                lwd_logger.info(
+                    "[Lwd][perf] cloud-step ts=%.3f connection=%s seqno=%d forward=%.2f "
+                    "sample=%.2f send=%.2f total=%.2fms rows=%d",
+                    time.monotonic(),
+                    connection,
+                    seqno,
+                    self._lwd_forward_ms,
+                    (_t_sample - _t0) * 1000,
+                    (time.monotonic() - _t_sample) * 1000,
+                    (time.monotonic() - _t0) * 1000,
+                    hidden.shape[0],
+                )
             if is_driver and output is not None:
                 target = output.get_model_runner_output() if isinstance(output, AsyncModelRunnerOutput) else output
                 target.lwd_down_carriers = carriers
