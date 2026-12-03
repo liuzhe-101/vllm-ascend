@@ -216,6 +216,12 @@ class LwdNpuUcxChannelIo:
         # stream. Order the D2H after that producer work or it can read
         # half-written bytes under back-to-back submits.
         producer = torch.npu.current_stream()
+        # #region debug-point B:down-producer-event
+        _debug_producer_event = None
+        if self.tag.startswith("lwd_down/"):
+            _debug_producer_event = torch.npu.Event()
+            _debug_producer_event.record()
+        # #endregion
         self._stream.wait_stream(producer)
         if self._tr_submit_send:
             self._tr_submit_send = False
@@ -228,7 +234,17 @@ class LwdNpuUcxChannelIo:
                 self._sq.qsize(),
             )
         # #region debug-point B:send-enqueue
-        self._sq.put((seqno, tensor, aux_tensor, future, _debug_submit_ts, _debug_submit_wall))
+        self._sq.put(
+            (
+                seqno,
+                tensor,
+                aux_tensor,
+                future,
+                _debug_submit_ts,
+                _debug_submit_wall,
+                _debug_producer_event,
+            )
+        )
         # #endregion
 
     def submit_recv(
@@ -312,7 +328,15 @@ class LwdNpuUcxChannelIo:
             if task is None:
                 break
             # #region debug-point B:send-dequeue
-            seqno, tensor, aux_tensor, future, _debug_submit_ts, _debug_submit_wall = task
+            (
+                seqno,
+                tensor,
+                aux_tensor,
+                future,
+                _debug_submit_ts,
+                _debug_submit_wall,
+                _debug_producer_event,
+            ) = task
             _debug_dequeue_ts = time.monotonic()
             # #endregion
             try:
@@ -324,6 +348,7 @@ class LwdNpuUcxChannelIo:
                     _debug_submit_ts,
                     _debug_submit_wall,
                     _debug_dequeue_ts,
+                    _debug_producer_event,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("[ucx-trace] %s SEND_FAILED seqno=%s err=%r", self.tag, seqno, exc)
@@ -339,6 +364,7 @@ class LwdNpuUcxChannelIo:
         _debug_submit_ts: float,
         _debug_submit_wall: float,
         _debug_dequeue_ts: float,
+        _debug_producer_event: Any,
     ) -> None:
         payload_bytes = self._nbytes(tensor)
         aux_bytes = self._nbytes(aux_tensor) if aux_tensor is not None else 0
@@ -363,14 +389,26 @@ class LwdNpuUcxChannelIo:
             tag = seqno if seqno is not None else _NO_SEQNO_TAG
             # #region debug-point B:d2h-start
             t0 = time.monotonic()
+            _debug_d2h_start_event = None
+            _debug_d2h_end_event = None
             # #endregion
             with torch.inference_mode(), torch.npu.stream(self._stream):
+                # #region debug-point B:down-d2h-events
+                if _debug_producer_event is not None:
+                    _debug_d2h_start_event = torch.npu.Event()
+                    _debug_d2h_start_event.record()
+                # #endregion
                 mv = memoryview(stg.buf)
                 dst = torch.frombuffer(mv[:payload_bytes], dtype=tensor.dtype)
                 dst.copy_(tensor.reshape(dst.shape))
                 if aux_bytes:
                     adst = torch.frombuffer(mv[payload_bytes:total], dtype=aux_tensor.dtype)
                     adst.copy_(aux_tensor.reshape(adst.shape))
+                # #region debug-point B:down-d2h-events
+                if _debug_producer_event is not None:
+                    _debug_d2h_end_event = torch.npu.Event()
+                    _debug_d2h_end_event.record()
+                # #endregion
             # #region debug-point B:d2h-done
             _t_d2h_done = time.monotonic()
             # #endregion
@@ -400,6 +438,11 @@ class LwdNpuUcxChannelIo:
                 _t_send_start,
                 total,
                 _debug_submit_wall,
+                (
+                    _debug_producer_event,
+                    _debug_d2h_start_event,
+                    _debug_d2h_end_event,
+                ),
             )
             # #endregion
             self._ch.send(
@@ -443,6 +486,7 @@ class LwdNpuUcxChannelIo:
                 _t_send_start,
                 _total_bytes,
                 _submit_wall,
+                _debug_down_events,
             ) = _debug_send
             lwd_logger.info(
                 "[Lwd][perf][DEBUG] ucx-send submit_ts=%.3f done_ts=%.3f "
@@ -465,6 +509,27 @@ class LwdNpuUcxChannelIo:
                 (_t_send_done - _t_submit) * 1000,
                 op.error,
             )
+            # #region debug-point B:ucx-down-events
+            _producer_event, _d2h_start_event, _d2h_end_event = _debug_down_events
+            if _producer_event is not None and _d2h_start_event is not None and _d2h_end_event is not None:
+                try:
+                    _producer_wait = _producer_event.elapsed_time(_d2h_start_event)
+                    _d2h_copy = _d2h_start_event.elapsed_time(_d2h_end_event)
+                except RuntimeError:
+                    pass
+                else:
+                    lwd_logger.info(
+                        "[Lwd][perf][DEBUG] ucx-down-events ts=%.3f seqno=%s "
+                        "producer_wait=%.2f d2h_copy=%.2f send_completion=%.2fms "
+                        "session=ucx-itl-degradation run=pre-fix h=B "
+                        "loc=ucx-down-events",
+                        _t_send_done,
+                        op.tag,
+                        _producer_wait,
+                        _d2h_copy,
+                        (_t_send_done - _t_send_start) * 1000,
+                    )
+            # #endregion
             # #endregion
 
         return cb

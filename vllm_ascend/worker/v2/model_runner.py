@@ -1455,7 +1455,7 @@ class NPUModelRunner(GPUModelRunner):
             # snapshot, so a later synchronize guarantees completion. Queue
             # the matching forward pair as a (ev0, ev1, ev2) span; elapsed is
             # read by the consumer via query(), never assumed.
-            dev_pair = getattr(self, "_debug_v2_dev_pair", None)
+            dev_pair = getattr(self, "_debug_v2_active_forward_events", None)
             if dev_pair is not None:
                 dev_ev2 = torch.cuda.Event()
                 dev_ev2.record()
@@ -1463,7 +1463,7 @@ class NPUModelRunner(GPUModelRunner):
                     self._debug_v2_dev_spans = []
                 self._debug_v2_dev_spans.append((dev_pair[0], dev_pair[1], dev_ev2))
                 del self._debug_v2_dev_spans[:-8]
-                self._debug_v2_dev_pair = None
+                self._debug_v2_active_forward_events = None
             # #endregion
             self._copy_num_computed_tokens_to_cpu()
 
