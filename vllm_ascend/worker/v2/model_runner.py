@@ -18,7 +18,6 @@
 #
 
 import inspect
-import time
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -31,7 +30,6 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.logger import logger
-from vllm.lwd_logger import lwd_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -678,9 +676,6 @@ class NPUModelRunner(GPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
-        # #region debug-point A:npu-v2-execute-start
-        _debug_npu_v2_start = time.monotonic()
-        # #endregion
         self._cpp_execution_time_ms = None
         profiling_config = self.ascend_config.scheduler_config.profiling_chunk_config
         execution_start_time = _start_profiling_chunk_timing(
@@ -710,9 +705,6 @@ class NPUModelRunner(GPUModelRunner):
         forward_failed = True
         with dp_coordination_context:
             try:
-                # #region debug-point A:npu-v2-core-start
-                _debug_npu_v2_core_start = time.monotonic()
-                # #endregion
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -728,9 +720,6 @@ class NPUModelRunner(GPUModelRunner):
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
-        # #region debug-point A:npu-v2-core-done
-        _debug_npu_v2_core_done = time.monotonic()
-        # #endregion
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
@@ -777,28 +766,6 @@ class NPUModelRunner(GPUModelRunner):
             self.execute_model_state = state._replace(
                 input_batch=replace(state.input_batch, num_reqs=len(scheduler_output.num_scheduled_tokens))
             )
-        # #region debug-point A:npu-v2-execute-summary
-        if not dummy_run and not is_profile:
-            _debug_npu_v2_end = time.monotonic()
-            _debug_lwd_batch = getattr(scheduler_output, "lwd_batch", None)
-            _debug_npu_v2_seqno = _debug_lwd_batch.seqno if _debug_lwd_batch is not None else -1
-            _debug_npu_v2_core_ms = (_debug_npu_v2_core_done - _debug_npu_v2_core_start) * 1000
-            _debug_npu_v2_total_ms = (_debug_npu_v2_end - _debug_npu_v2_start) * 1000
-            lwd_logger.info(
-                "[Lwd][perf][DEBUG] v2-npu-execute ts=%.3f seqno=%d req_ids=%s "
-                "tokens=%d new_reqs=%d core_execute=%.2f npu_extra=%.2f "
-                "total=%.2fms session=ucx-itl-degradation run=pre-fix h=A "
-                "loc=ascend-v2-execute",
-                _debug_npu_v2_end,
-                _debug_npu_v2_seqno,
-                ",".join(scheduler_output.num_scheduled_tokens),
-                scheduler_output.total_num_scheduled_tokens,
-                len(scheduler_output.scheduled_new_reqs),
-                _debug_npu_v2_core_ms,
-                _debug_npu_v2_total_ms - _debug_npu_v2_core_ms,
-                _debug_npu_v2_total_ms,
-            )
-        # #endregion
         return output
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
@@ -887,14 +854,6 @@ class NPUModelRunner(GPUModelRunner):
         npu attention backends need seq_lens_cpu to work, so we prepare
         seq_lens_cpu here.
         """
-        # #region debug-point A:npu-prep-split
-        # Sub-span attribution for the prep_inputs= field of v2-generic-forward.
-        # Both centralized and LWD cloud runs execute this shared code, so the
-        # per-sub-span deltas localize the decode-step gap. h2d/idx_h2d/combine
-        # covering a drain wait (pageable H2D serializing with the compute
-        # stream) shows up as a large sub-span, not as host Python.
-        _debug_prep_t0 = time.monotonic()
-        # #endregion
         self._check_finegrained_tp_graph_step(batch_desc.cg_mode)
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
@@ -910,16 +869,10 @@ class NPUModelRunner(GPUModelRunner):
         req_ids = batch_req_state.req_ids
 
         self._update_seq_lens_cpu(scheduler_output, req_ids)
-        # #region debug-point A:npu-prep-split
-        _debug_prep_t_seq = time.monotonic()
-        # #endregion
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
         idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
-        # #region debug-point A:npu-prep-split
-        _debug_prep_t_idx = time.monotonic()
-        # #endregion
         num_reqs = len(req_ids)
 
         num_valid_tokens = num_scheduled_tokens_np
@@ -939,9 +892,6 @@ class NPUModelRunner(GPUModelRunner):
             num_valid_tokens,
             kv_cache_config=self.kv_cache_config,
         )
-        # #region debug-point A:npu-prep-split
-        _debug_prep_t_attn_state = time.monotonic()
-        # #endregion
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
@@ -1027,17 +977,11 @@ class NPUModelRunner(GPUModelRunner):
 
             query_start_loc = self.input_buffers.query_start_loc
             async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
-        # #region debug-point A:npu-prep-split
-        _debug_prep_t_qsl = time.monotonic()
-        # #endregion
 
         if draft_tokens:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
                 idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
             )
-        # #region debug-point A:npu-prep-split
-        _debug_prep_t_expand = time.monotonic()
-        # #endregion
 
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
@@ -1066,9 +1010,6 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.positions,
             self.input_buffers.seq_lens,
         )
-        # #region debug-point A:npu-prep-split
-        _debug_prep_t_pos = time.monotonic()
-        # #endregion
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
@@ -1094,9 +1035,6 @@ class NPUModelRunner(GPUModelRunner):
             total_num_logits,
             self.model_state.num_new_sampled_tokens_per_step,
         )
-        # #region debug-point A:npu-prep-split
-        _debug_prep_t_combine = time.monotonic()
-        # #endregion
 
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
@@ -1161,33 +1099,7 @@ class NPUModelRunner(GPUModelRunner):
 
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
-        # #region debug-point A:npu-prep-split
-        _debug_prep_t_end = time.monotonic()
-        lwd_logger.info(
-            "[Lwd][perf][DEBUG] npu-prep-split ts=%.3f reqs=%d tokens=%d "
-            "has_prefill=%d seq_lens_cpu=%.2f seq_sync=%.2f dev_fwd=%.2f "
-            "dev_sample=%.2f idx_h2d=%.2f attn_state=%.2f "
-            "qsl=%.2f expand=%.2f pos=%.2f combine=%.2f construct=%.2f "
-            "total=%.2fms session=ucx-itl-degradation run=pre-fix h=A "
-            "loc=npu-prep-split",
-            _debug_prep_t_end,
-            num_reqs,
-            num_tokens,
-            int(batch_req_state.has_prefill),
-            (_debug_prep_t_seq - _debug_prep_t0) * 1000,
-            getattr(self, "_debug_v2_seq_sync_ms", 0.0),
-            getattr(self, "_debug_v2_dev_fwd_ms", 0.0),
-            getattr(self, "_debug_v2_dev_sample_ms", 0.0),
-            (_debug_prep_t_idx - _debug_prep_t_seq) * 1000,
-            (_debug_prep_t_attn_state - _debug_prep_t_idx) * 1000,
-            (_debug_prep_t_qsl - _debug_prep_t_attn_state) * 1000,
-            (_debug_prep_t_expand - _debug_prep_t_qsl) * 1000,
-            (_debug_prep_t_pos - _debug_prep_t_expand) * 1000,
-            (_debug_prep_t_combine - _debug_prep_t_pos) * 1000,
-            (_debug_prep_t_end - _debug_prep_t_combine) * 1000,
-            (_debug_prep_t_end - _debug_prep_t0) * 1000,
-        )
-        # #endregion
+
         return input_batch
 
     def prepare_inputs(
@@ -1476,21 +1388,6 @@ class NPUModelRunner(GPUModelRunner):
 
         # Non-last PP stages receive rejections without owning a speculator.
         if self.speculator is not None or self.sync_spec_pp_cpu_counts:
-            # #region debug-point A:npu-dev-sample-event
-            # Recorded on the default stream BEFORE the D2H wait_stream
-            # snapshot, so a later synchronize guarantees completion. Queue
-            # the matching forward pair as a (ev0, ev1, ev2) span; elapsed is
-            # read by the consumer via query(), never assumed.
-            dev_pair = getattr(self, "_debug_v2_active_forward_events", None)
-            if dev_pair is not None:
-                dev_ev2 = torch.cuda.Event()
-                dev_ev2.record()
-                if not hasattr(self, "_debug_v2_dev_spans"):
-                    self._debug_v2_dev_spans = []
-                self._debug_v2_dev_spans.append((dev_pair[0], dev_pair[1], dev_ev2))
-                del self._debug_v2_dev_spans[:-8]
-                self._debug_v2_active_forward_events = None
-            # #endregion
             self._copy_num_computed_tokens_to_cpu()
 
     def postprocess_num_computed_tokens(self, input_batch: AscendInputBatch) -> None:
@@ -1524,34 +1421,12 @@ class NPUModelRunner(GPUModelRunner):
 
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
-        self._debug_v2_seq_sync_ms = 0.0
-        self._debug_v2_dev_fwd_ms = -1.0
-        self._debug_v2_dev_sample_ms = -1.0
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
-            _debug_seq_sync_start = time.monotonic()
             self.num_computed_tokens_event.synchronize()
-            self._debug_v2_seq_sync_ms = (time.monotonic() - _debug_seq_sync_start) * 1000
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
-            # #region debug-point A:npu-dev-elapsed
-            # Consume one completed span (query() is non-blocking; incomplete
-            # spans stay queued for a later step). A pair mismatched by step
-            # pipelining raises on elapsed_time; the span is then dropped with
-            # -1.0 sentinels instead of killing the worker (probe must be
-            # fail-open, unlike production code).
-            dev_spans = getattr(self, "_debug_v2_dev_spans", None)
-            if dev_spans:
-                dev_ev0, dev_ev1, dev_ev2 = dev_spans[0]
-                if dev_ev0.query() and dev_ev1.query() and dev_ev2.query():
-                    try:
-                        self._debug_v2_dev_fwd_ms = dev_ev0.elapsed_time(dev_ev1)
-                        self._debug_v2_dev_sample_ms = dev_ev1.elapsed_time(dev_ev2)
-                    except RuntimeError:
-                        pass
-                    dev_spans.pop(0)
-            # #endregion
 
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.

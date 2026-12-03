@@ -247,7 +247,6 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
             cloud_id=connection.cloud_id,
             tensor=payload,
             seqno=seqno,
-            debug_req_ids=tuple(batch_meta.req_ids),
         )
         self._lwd_submit_up_send(request)
         # [Lwd][perf] TTFT probes: forward = the embed forward;
@@ -255,22 +254,14 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
         # bridge's handle.wait) — if the UP world broadcast is waiting on
         # the cloud's enqueue, this segment grows visibly (direct evidence
         # of chunk-level lockstep)
-        # #region debug-point E:embed-summary
-        _t_embed_done = time.monotonic()
-        lwd_logger.info(
-            "[Lwd][perf] embed start_ts=%.3f end_ts=%.3f seqno=%s forward=%.2f "
-            "submit_send=%.2f total=%.2fms tokens=%d req_ids=%s "
-            "session=ucx-itl-degradation run=pre-fix h=E loc=edge-embed",
-            _t0,
-            _t_embed_done,
+        lwd_logger.debug(
+            "[Lwd][perf] embed seqno=%s forward=%.2f submit_send=%.2f total=%.2fms tokens=%d",
             seqno,
             (_t_fwd - _t0) * 1000,
-            (_t_embed_done - _t_fwd) * 1000,
-            (_t_embed_done - _t0) * 1000,
+            (time.monotonic() - _t_fwd) * 1000,
+            (time.monotonic() - _t0) * 1000,
             len(flat_token_ids),
-            ",".join(map(str, batch_meta.req_ids)),
         )
-        # #endregion
         return self._lwd_watermarked_output(connection)
 
     def _lwd_build_up_payload(
@@ -350,7 +341,6 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
                 edge_id=connection.edge_id,
                 cloud_id=connection.cloud_id,
                 seqno=seqno,
-                debug_req_ids=tuple(batch_meta.req_ids),
             )
         )
         _t_post = time.monotonic()
@@ -393,23 +383,14 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
             sampled_token_ids.append(flat_ids[off : off + accept])
             off += len(ranks)
         _t_sel = time.monotonic()
-        # #region debug-point C:unembed-summary
-        # wait_tensor ends at UCX future binding / device-stream ordering;
-        # h2d_device is read only after select_token_batch's existing sync.
-        _h2d_start_event = recv_future._debug_h2d_start_event
-        _h2d_device = "na"
-        if _h2d_start_event is not None and recv_future._done_event is not None:
-            _h2d_device = f"{_h2d_start_event.elapsed_time(recv_future._done_event):.2f}"
-        _accepted_tokens = sum(batch_meta.num_accept_tokens)
-        # post_recv = posting the irecv; wait_tensor = receive/callback bind;
-        # lm_head/select are host spans and select includes the existing D2H sync.
+        # [Lwd][perf] Temporary probes attributing single-request latency:
+        # post_recv = posting the irecv; wait_tensor = waiting for the
+        # tensor to land (network); lm_head = the vocabulary forward
+        # (weight bandwidth); select = argsort name lookup (.item sync);
+        # total = the whole edge tail
         lwd_logger.info(
-            "[Lwd][perf] unembed start_ts=%.3f end_ts=%.3f seqno=%s post_recv=%.2f "
-            "wait_tensor=%.2f lm_head=%.2f select=%.2f total=%.2fms reqs=%d "
-            "accepted=%d h2d_device=%s req_ids=%s session=ucx-itl-degradation "
-            "run=pre-fix h=C loc=edge-unembed",
-            _t0,
-            time.monotonic(),
+            "[Lwd][perf] unembed seqno=%s post_recv=%.2f wait_tensor=%.2f "
+            "lm_head=%.2f select=%.2f total=%.2fms reqs=%d",
             seqno,
             (_t_post - _t0) * 1000,
             (_t_tensor - _t_post) * 1000,
@@ -417,11 +398,7 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
             (_t_sel - _t_lm) * 1000,
             (_t_sel - _t0) * 1000,
             len(batch_meta.req_ids),
-            _accepted_tokens,
-            _h2d_device,
-            ",".join(map(str, batch_meta.req_ids)),
         )
-        # #endregion
         output = self._lwd_watermarked_output()
         output.req_ids = batch_meta.req_ids
         output.req_id_to_index = {req_id: index for index, req_id in enumerate(batch_meta.req_ids)}

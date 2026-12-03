@@ -53,7 +53,6 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import BatchDescriptor, ForwardContext, get_forward_context
 from vllm.logger import logger
-from vllm.lwd_logger import lwd_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.model_loader import get_model
@@ -2358,10 +2357,6 @@ class NPUModelRunner(GPUModelRunner):
         )
         if self.execute_model_state is not None:
             raise RuntimeError("State error: sample_tokens() must be called after execute_model() returns None.")
-        # [perf] phase probe: the whole execute_model span (preprocess +
-        # forward + logits); the scheduled token count separates prefill
-        # and decode steps.
-        _t_exec = time.monotonic()
 
         # If ngram_gpu is used, we need to copy the scheduler_output to avoid
         # the modification has influence on the scheduler_output in engine core process.
@@ -2798,14 +2793,6 @@ class NPUModelRunner(GPUModelRunner):
         # previous model forward without breaking async scheduling.
         if deferred_state_corrections_fn:
             deferred_state_corrections_fn()
-
-        lwd_logger.info(
-            "[perf] forward ts=%.3f dur=%.2fms tokens=%d reqs=%d",
-            time.monotonic(),
-            (time.monotonic() - _t_exec) * 1000,
-            scheduler_output.total_num_scheduled_tokens,
-            len(self.input_batch.req_ids),
-        )
         return None
 
     def _num_drafter_query_tokens(self) -> int:
@@ -2914,7 +2901,6 @@ class NPUModelRunner(GPUModelRunner):
             return output
 
         # Unpack ephemeral state.
-        _t_sample = time.monotonic()
         (
             scheduler_output,
             logits,
@@ -3063,14 +3049,6 @@ class NPUModelRunner(GPUModelRunner):
             ):
                 global_stream().wait_event(self.sampling_done_event)
                 self._update_states_after_model_execute(sampler_output.sampled_token_ids, scheduler_output)
-
-        # [perf] phase probe: the whole sample_tokens span (sampler + spec
-        # draft + bookkeeping), with the completion timestamp for pairing.
-        lwd_logger.info(
-            "[perf] sample ts=%.3f dur=%.2fms",
-            time.monotonic(),
-            (time.monotonic() - _t_sample) * 1000,
-        )
 
         if not self.use_async_scheduling:
             return model_runner_output

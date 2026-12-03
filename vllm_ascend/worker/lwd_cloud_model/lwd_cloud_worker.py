@@ -192,9 +192,6 @@ class LwdCloudWorker(LwdWorkerBase):
     # ------------------------------------------------------------------ #
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        # #region debug-point B:cloud-execute-start
-        _debug_cloud_execute_start = time.monotonic()
-        # #endregion
         self._lwd_up_post_recvs(scheduler_output)
 
         # finished_req_ids releases runner and host-stage request state.
@@ -202,24 +199,7 @@ class LwdCloudWorker(LwdWorkerBase):
             self._lwd_cloud_flush_finished(scheduler_output.finished_req_ids)
 
         lwd_get_data_plane().poll_completions()  # lazy keepalive reap
-        output = super().execute_model(scheduler_output)
-        # #region debug-point B:cloud-execute-summary
-        _debug_cloud_execute_end = time.monotonic()
-        _debug_lwd_batch = getattr(scheduler_output, "lwd_batch", None)
-        _debug_cloud_seqno = _debug_lwd_batch.seqno if _debug_lwd_batch is not None else -1
-        lwd_logger.info(
-            "[Lwd][perf][DEBUG] cloud-execute start_ts=%.3f end_ts=%.3f seqno=%d "
-            "req_ids=%s tokens=%d total=%.2fms session=ucx-itl-degradation "
-            "run=pre-fix h=B loc=cloud-worker-execute",
-            _debug_cloud_execute_start,
-            _debug_cloud_execute_end,
-            _debug_cloud_seqno,
-            ",".join(scheduler_output.num_scheduled_tokens),
-            scheduler_output.total_num_scheduled_tokens,
-            (_debug_cloud_execute_end - _debug_cloud_execute_start) * 1000,
-        )
-        # #endregion
-        return output
+        return super().execute_model(scheduler_output)
 
     def _lwd_up_post_recvs(self, scheduler_output: SchedulerOutput) -> None:
         """Apply abort notices carried by normal or abort-only scheduler batches."""
@@ -277,7 +257,6 @@ class LwdCloudWorker(LwdWorkerBase):
             num_elements=self._lwd_up_layout.numel(fields.num_tokens),
             seqno=fields.seqno,
             aux_num_elements=fields.aux_rows * 3,
-            debug_req_ids=tuple(fields.req_ids),
             recv_buffer=recv_buffer,
             stage_segments=stage_segments,
         )
@@ -755,7 +734,6 @@ class LwdCloudWorker(LwdWorkerBase):
                             cloud_id=connection.cloud_id,
                             tensor=hidden,
                             seqno=seqno,
-                            debug_req_ids=tuple(req_ids),
                         )
                     )
                 if not is_driver:
@@ -767,23 +745,15 @@ class LwdCloudWorker(LwdWorkerBase):
                 carrier = (meta_dev, seg_lens_host, req_ids, hidden.numel(), seqno, connection)
                 carriers.append(carrier)
                 ready_events[connection] = ready_event
-                # #region debug-point B:cloud-step
-                _t_cloud_step = time.monotonic()
                 lwd_logger.info(
-                    "[Lwd][perf] cloud-step ts=%.3f sample_start_ts=%.3f connection=%s "
-                    "seqno=%d sample=%.2f send=%.2f total=%.2fms rows=%d req_ids=%s "
-                    "session=ucx-itl-degradation run=pre-fix h=B loc=cloud-worker-step",
-                    _t_cloud_step,
-                    _t0,
+                    "[Lwd][perf] cloud-step connection=%s seqno=%d sample=%.2f send=%.2f total=%.2fms rows=%d",
                     connection,
                     seqno,
                     (_t_sample - _t0) * 1000,
-                    (_t_cloud_step - _t_sample) * 1000,
-                    (_t_cloud_step - _t0) * 1000,
+                    (time.monotonic() - _t_sample) * 1000,
+                    (time.monotonic() - _t0) * 1000,
                     hidden.shape[0],
-                    ",".join(map(str, req_ids)),
                 )
-                # #endregion
             if is_driver and output is not None:
                 target = output.get_model_runner_output() if isinstance(output, AsyncModelRunnerOutput) else output
                 target.lwd_down_carriers = carriers

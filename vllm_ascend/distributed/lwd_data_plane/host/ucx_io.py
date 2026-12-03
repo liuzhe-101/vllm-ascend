@@ -202,11 +202,6 @@ class LwdNpuUcxChannelIo:
         req: Any,
         future: Any,
     ) -> None:
-        # #region debug-point B:send-submit
-        _debug_submit_ts = time.monotonic()
-        _debug_submit_wall = time.time()
-        future._debug_req_ids = tuple(getattr(req, "debug_req_ids", ()))
-        # #endregion
         # Fast fail on the edge: a frame larger than the negotiated block
         # can never reach the cloud. Queueing it would leave the request
         # awaiting forever because _do_send only finalizes the future.
@@ -216,12 +211,6 @@ class LwdNpuUcxChannelIo:
         # stream. Order the D2H after that producer work or it can read
         # half-written bytes under back-to-back submits.
         producer = torch.npu.current_stream()
-        # #region debug-point B:down-producer-event
-        _debug_producer_event = None
-        if self.tag.startswith("lwd_down/"):
-            _debug_producer_event = torch.npu.Event()
-            _debug_producer_event.record()
-        # #endregion
         self._stream.wait_stream(producer)
         if self._tr_submit_send:
             self._tr_submit_send = False
@@ -233,19 +222,7 @@ class LwdNpuUcxChannelIo:
                 (self._nbytes(aux_tensor) if aux_tensor is not None else 0),
                 self._sq.qsize(),
             )
-        # #region debug-point B:send-enqueue
-        self._sq.put(
-            (
-                seqno,
-                tensor,
-                aux_tensor,
-                future,
-                _debug_submit_ts,
-                _debug_submit_wall,
-                _debug_producer_event,
-            )
-        )
-        # #endregion
+        self._sq.put((seqno, tensor, aux_tensor, future))
 
     def submit_recv(
         self,
@@ -257,11 +234,6 @@ class LwdNpuUcxChannelIo:
         *,
         post_h2d: Any = None,
     ) -> None:
-        # #region debug-point C:recv-submit
-        _debug_recv_submit_ts = time.monotonic()
-        _debug_recv_submit_wall = time.time()
-        future._debug_req_ids = tuple(getattr(req, "debug_req_ids", ()))
-        # #endregion
         tag = seqno if seqno is not None else _NO_SEQNO_TAG
         if self._tr_submit_recv:
             self._tr_submit_recv = False
@@ -274,20 +246,7 @@ class LwdNpuUcxChannelIo:
                 aux_buffer.numel() if aux_buffer is not None else 0,  # symbolic-meta-ok: log-only size
                 req.stage_segments is not None,
             )
-        # #region debug-point C:recv-post
-        self._ch.recv(
-            tag,
-            cb=self._recv_cb(
-                buffer,
-                aux_buffer,
-                future,
-                req,
-                post_h2d,
-                _debug_recv_submit_ts,
-                _debug_recv_submit_wall,
-            ),
-        )
-        # #endregion
+        self._ch.recv(tag, cb=self._recv_cb(buffer, aux_buffer, future, req, post_h2d))
 
     def add_skipped(self, seqno: int) -> None:
         """Silently drop this seqno's frame on the recv side: a pre-armed
@@ -327,45 +286,15 @@ class LwdNpuUcxChannelIo:
             task = self._sq.get()
             if task is None:
                 break
-            # #region debug-point B:send-dequeue
-            (
-                seqno,
-                tensor,
-                aux_tensor,
-                future,
-                _debug_submit_ts,
-                _debug_submit_wall,
-                _debug_producer_event,
-            ) = task
-            _debug_dequeue_ts = time.monotonic()
-            # #endregion
+            seqno, tensor, aux_tensor, future = task
             try:
-                self._do_send(
-                    seqno,
-                    tensor,
-                    aux_tensor,
-                    future,
-                    _debug_submit_ts,
-                    _debug_submit_wall,
-                    _debug_dequeue_ts,
-                    _debug_producer_event,
-                )
+                self._do_send(seqno, tensor, aux_tensor, future)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("[ucx-trace] %s SEND_FAILED seqno=%s err=%r", self.tag, seqno, exc)
                 with contextlib.suppress(Exception):
                     future._finalize(error=exc)
 
-    def _do_send(
-        self,
-        seqno: int | None,
-        tensor: Any,
-        aux_tensor: Any,
-        future: Any,
-        _debug_submit_ts: float,
-        _debug_submit_wall: float,
-        _debug_dequeue_ts: float,
-        _debug_producer_event: Any,
-    ) -> None:
+    def _do_send(self, seqno: int | None, tensor: Any, aux_tensor: Any, future: Any) -> None:
         payload_bytes = self._nbytes(tensor)
         aux_bytes = self._nbytes(aux_tensor) if aux_tensor is not None else 0
         total = payload_bytes + aux_bytes
@@ -377,41 +306,18 @@ class LwdNpuUcxChannelIo:
         # Library-pool staging block (pool depth = in-flight cap, i.e.
         # backpressure; blocks until one frees — the completion callback
         # releases it back; registration/rcache handled by the library).
-        # #region debug-point B:staging-start
-        _t_staging_start = time.monotonic()
-        # #endregion
         stg = self._ch.acquire_staging()
-        # #region debug-point B:staging-acquired
-        _t_staging_done = time.monotonic()
-        # #endregion
         sent = False
         try:
             tag = seqno if seqno is not None else _NO_SEQNO_TAG
-            # #region debug-point B:d2h-start
             t0 = time.monotonic()
-            _debug_d2h_start_event = None
-            _debug_d2h_end_event = None
-            # #endregion
             with torch.inference_mode(), torch.npu.stream(self._stream):
-                # #region debug-point B:down-d2h-events
-                if _debug_producer_event is not None:
-                    _debug_d2h_start_event = torch.npu.Event()
-                    _debug_d2h_start_event.record()
-                # #endregion
                 mv = memoryview(stg.buf)
                 dst = torch.frombuffer(mv[:payload_bytes], dtype=tensor.dtype)
                 dst.copy_(tensor.reshape(dst.shape))
                 if aux_bytes:
                     adst = torch.frombuffer(mv[payload_bytes:total], dtype=aux_tensor.dtype)
                     adst.copy_(aux_tensor.reshape(adst.shape))
-                # #region debug-point B:down-d2h-events
-                if _debug_producer_event is not None:
-                    _debug_d2h_end_event = torch.npu.Event()
-                    _debug_d2h_end_event.record()
-                # #endregion
-            # #region debug-point B:d2h-done
-            _t_d2h_done = time.monotonic()
-            # #endregion
             if self._tr_d2h:
                 self._tr_d2h = False
                 lwd_logger.info(
@@ -420,117 +326,30 @@ class LwdNpuUcxChannelIo:
                     "stuck in D2H or staging acquire)",
                     self.tag,
                     seqno,
-                    (_t_d2h_done - t0) * 1000,
+                    (time.monotonic() - t0) * 1000,
                 )
             event = LwdHostDoneEvent()
             # bind BEFORE send: the handle must be in place before the
             # completion callback (IO thread) sets the event.
             future._bind(handles=[], done_event=event)
-            # #region debug-point B:send-submit
-            _t_send_start = time.monotonic()
-            _debug_send = (
-                _debug_submit_ts,
-                _debug_dequeue_ts,
-                _t_staging_start,
-                _t_staging_done,
-                t0,
-                _t_d2h_done,
-                _t_send_start,
-                total,
-                _debug_submit_wall,
-                (
-                    _debug_producer_event,
-                    _debug_d2h_start_event,
-                    _debug_d2h_end_event,
-                ),
-            )
-            # #endregion
-            self._ch.send(
-                tag,
-                stg.addr,
-                total,
-                ref=stg,
-                cb=self._send_done(event, stg, future, _debug_send),
-            )
+            self._ch.send(tag, stg.addr, total, ref=stg, cb=self._send_done(event, stg, future))
             sent = True
         finally:
             if not sent:
                 self._ch.release_staging(stg)
 
-    def _send_done(
-        self, event: LwdHostDoneEvent, stg: Any, future: Any, _debug_send: tuple[Any, ...]
-    ) -> Callable[[Any], None]:
+    def _send_done(self, event: LwdHostDoneEvent, stg: Any, future: Any) -> Callable[[Any], None]:
         def cb(op) -> None:  # noqa: ANN001 - LwdUcxOp (lib IO thread)
             if self._tr_send_done:
                 self._tr_send_done = False
                 lwd_logger.info("[ucx-trace] %s SEND_DONE tag=%d size=%s err=%r", self.tag, op.tag, op.size, op.error)
-            # #region debug-point B:send-complete-ts
-            _t_send_done = time.monotonic()
-            _send_done_wall = time.time()
-            # #endregion
-            # Release/wake first: diagnostic logging must not hold staging or
-            # delay the producer's completion notification.
+            # op completion = data handed over: return the staging block
+            # to the library pool.
             self._ch.release_staging(stg)
             event.set()
             if op.error is not None:
                 with contextlib.suppress(Exception):
                     future._finalize(error=op.error)
-            # #region debug-point B:send-summary
-            (
-                _t_submit,
-                _t_dequeue,
-                _t_staging_start,
-                _t_staging_done,
-                _t_d2h_start,
-                _t_d2h_done,
-                _t_send_start,
-                _total_bytes,
-                _submit_wall,
-                _debug_down_events,
-            ) = _debug_send
-            lwd_logger.info(
-                "[Lwd][perf][DEBUG] ucx-send submit_ts=%.3f done_ts=%.3f "
-                "submit_wall=%.6f done_wall=%.6f io=%s req_ids=%s seqno=%s bytes=%d "
-                "queue=%.2f staging=%.2f d2h=%.2f send_completion=%.2f "
-                "total=%.2fms err=%r session=ucx-itl-degradation run=pre-fix "
-                "h=B loc=ucx-sender-callback",
-                _t_submit,
-                _t_send_done,
-                _submit_wall,
-                _send_done_wall,
-                self.tag,
-                ",".join(getattr(future, "_debug_req_ids", ())),
-                op.tag,
-                _total_bytes,
-                (_t_dequeue - _t_submit) * 1000,
-                (_t_staging_done - _t_staging_start) * 1000,
-                (_t_d2h_done - _t_d2h_start) * 1000,
-                (_t_send_done - _t_send_start) * 1000,
-                (_t_send_done - _t_submit) * 1000,
-                op.error,
-            )
-            # #region debug-point B:ucx-down-events
-            _producer_event, _d2h_start_event, _d2h_end_event = _debug_down_events
-            if _producer_event is not None and _d2h_start_event is not None and _d2h_end_event is not None:
-                try:
-                    _producer_wait = _producer_event.elapsed_time(_d2h_start_event)
-                    _d2h_copy = _d2h_start_event.elapsed_time(_d2h_end_event)
-                except RuntimeError:
-                    pass
-                else:
-                    lwd_logger.info(
-                        "[Lwd][perf][DEBUG] ucx-down-events ts=%.3f seqno=%s "
-                        "producer_wait=%.2f d2h_copy=%.2f send_completion=%.2fms "
-                        "session=ucx-itl-degradation run=pre-fix h=B "
-                        "loc=ucx-down-events",
-                        _t_send_done,
-                        op.tag,
-                        _producer_wait,
-                        _d2h_copy,
-                        (_t_send_done - _t_send_start) * 1000,
-                    )
-            # #endregion
-            # #endregion
 
         return cb
 
@@ -549,17 +368,11 @@ class LwdNpuUcxChannelIo:
         future: Any,
         req: Any,
         post_h2d: Any = None,
-        _debug_recv_submit_ts: float = 0.0,
-        _debug_recv_submit_wall: float = 0.0,
     ) -> Callable[[Any], None]:
         stream = self._stream
         tag_str = self.tag
 
         def cb(op) -> None:  # noqa: ANN001 - LwdUcxOp (lib IO thread)
-            # #region debug-point C:recv-callback-entry
-            _t_recv_callback = time.monotonic()
-            _recv_callback_wall = time.time()
-            # #endregion
             if self._tr_recv_done:
                 self._tr_recv_done = False
                 lwd_logger.info(
@@ -585,10 +398,6 @@ class LwdNpuUcxChannelIo:
                     self._ch.fail(err)
                     return
                 with torch.inference_mode(), torch.npu.stream(stream):
-                    # #region debug-point C:h2d-device-start
-                    _h2d_start_event = torch.npu.Event()
-                    _h2d_start_event.record()
-                    # #endregion
                     mv = memoryview(data)
                     buffer.copy_(torch.frombuffer(mv[:payload_len], dtype=buffer.dtype), non_blocking=True)
                     if aux_buffer is not None:
@@ -600,15 +409,9 @@ class LwdNpuUcxChannelIo:
                         post_h2d(buffer, req)
                     done_event = torch.npu.Event()
                     done_event.record()
-                # #region debug-point C:h2d-posted
-                _t_h2d_posted = time.monotonic()
-                # #endregion
                 staged_event = None
                 if req.stage_segments is not None:
                     staged_event = self._stage_to_buffers(buffer, req, done_event)
-                # #region debug-point C:recv-bind
-                future._debug_h2d_start_event = _h2d_start_event
-                # #endregion
                 future._bind(
                     handles=[],
                     done_event=done_event,
@@ -617,39 +420,12 @@ class LwdNpuUcxChannelIo:
                     aux_tensor=aux_buffer,
                     staged_event=staged_event,
                 )
-                # #region debug-point C:recv-bound
-                _t_recv_bound = time.monotonic()
-                _recv_bind_wall = time.time()
-                # #endregion
                 # daemon mode: data is a shm-block view — register the H2D
                 # completion event so the port reaper can return the recv
                 # block (embedded's LwdUcxOp has no such method; skip).
                 recycle = getattr(op, "mark_recycle", None)
                 if recycle is not None:
                     recycle(done_event)
-                # #region debug-point C:recv-summary
-                lwd_logger.info(
-                    "[Lwd][perf][DEBUG] ucx-recv submit_ts=%.3f callback_ts=%.3f "
-                    "bind_ts=%.3f submit_wall=%.6f callback_wall=%.6f bind_wall=%.6f "
-                    "io=%s req_ids=%s seqno=%s bytes=%d recv_wait=%.2f h2d_submit=%.2f "
-                    "bind=%.2f total=%.2fms session=ucx-itl-degradation "
-                    "run=pre-fix h=C loc=ucx-receiver-callback",
-                    _debug_recv_submit_ts,
-                    _t_recv_callback,
-                    _t_recv_bound,
-                    _debug_recv_submit_wall,
-                    _recv_callback_wall,
-                    _recv_bind_wall,
-                    tag_str,
-                    ",".join(getattr(future, "_debug_req_ids", ())),
-                    op.tag,
-                    payload_len + aux_len,
-                    (_t_recv_callback - _debug_recv_submit_ts) * 1000,
-                    (_t_h2d_posted - _t_recv_callback) * 1000,
-                    (_t_recv_bound - _t_h2d_posted) * 1000,
-                    (_t_recv_bound - _debug_recv_submit_ts) * 1000,
-                )
-                # #endregion
             except Exception as exc:  # noqa: BLE001
                 with contextlib.suppress(Exception):
                     future._finalize(error=exc)
