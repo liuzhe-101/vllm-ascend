@@ -69,6 +69,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     fill_mxfp_v_scale_cache,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
@@ -130,6 +131,9 @@ from vllm_ascend.worker.v2.model_states import (
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
+    AscendTargetDependentARSpeculator,
+)
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -1393,6 +1397,28 @@ class NPUModelRunner(GPUModelRunner):
             and "DFlash2DraftModel" in (spec.draft_model_config.architectures or [])
         ):
             return True
+
+        if spec is not None and spec.method == "mtp" and isinstance(self.speculator, AscendTargetDependentARSpeculator):
+            draft_backend = self.speculator.attn_backend
+            target_backends = [group.backend for groups in self.attn_groups for group in groups]
+            parallel_config = self.parallel_config
+            # DSA reads exact lengths on device; its CPU lengths are only upper
+            # bounds. Other backends and stateful/model-specific paths need the
+            # rejection-corrected host snapshot.
+            return (
+                draft_backend is not None
+                and issubclass(draft_backend, AscendDSABackend)
+                and bool(target_backends)
+                and all(issubclass(backend, AscendDSABackend) for backend in target_backends)
+                and parallel_config.pipeline_parallel_size == 1
+                and parallel_config.prefill_context_parallel_size == 1
+                and parallel_config.decode_context_parallel_size == 1
+                and self.vllm_config.kv_transfer_config is None
+                and not self.ascend_config.sparse_kv_offload_config.enabled
+                and not spec.enable_adaptive_verification
+                and not self.model_state.supports_mm_inputs
+                and not isinstance(self.model_state, MambaHybridModelState)
+            )
 
         if (
             spec is None

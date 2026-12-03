@@ -15,6 +15,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.attention.attention_c8_mxfp import (
@@ -24,12 +25,16 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_v_scale_cache_shape,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
+    AscendTargetDependentARSpeculator,
+)
 from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
 
 
@@ -2138,10 +2143,97 @@ def test_m3_dspark_device_length_policy_falls_back(m3_device_length_runner, unsu
     assert runner._can_skip_spec_cpu_length_sync() is False
 
 
+def _mtp_dsa_device_length_runner():
+    runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
+    runner.speculator = object.__new__(AscendTargetDependentARSpeculator)
+    runner.speculator.attn_backend = AscendDSABackend
+    runner.attn_groups = [[SimpleNamespace(backend=AscendDSABackend)]]
+    runner.model_state = SimpleNamespace(supports_mm_inputs=False)
+    runner.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+    runner.speculative_config = SimpleNamespace(method="mtp", enable_adaptive_verification=False)
+    return runner, output, batch
+
+
+def test_mtp_dsa_device_length_policy():
+    runner, _, _ = _mtp_dsa_device_length_runner()
+    assert runner._can_skip_spec_cpu_length_sync() is True
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        "no_spec_config",
+        "no_speculator",
+        "speculator_type",
+        "method",
+        "no_draft_backend",
+        "draft_backend",
+        "no_target_backends",
+        "target_backend",
+        "mixed_target_backends",
+        "pipeline_parallel_size",
+        "prefill_context_parallel_size",
+        "decode_context_parallel_size",
+        "kv_transfer",
+        "sparse_offload",
+        "adaptive",
+        "multimodal",
+        "hybrid",
+        "pp_exact_counts",
+    ],
+)
+def test_mtp_dsa_device_length_policy_falls_back(unsupported):
+    runner, _, _ = _mtp_dsa_device_length_runner()
+    spec = runner.speculative_config
+    if unsupported == "no_spec_config":
+        runner.speculative_config = None
+    elif unsupported == "no_speculator":
+        runner.speculator = None
+    elif unsupported == "speculator_type":
+        runner.speculator = object()
+    elif unsupported == "method":
+        spec.method = "eagle"
+    elif unsupported == "no_draft_backend":
+        runner.speculator.attn_backend = None
+    elif unsupported == "draft_backend":
+        runner.speculator.attn_backend = AscendAttentionBackend
+    elif unsupported == "no_target_backends":
+        runner.attn_groups = []
+    elif unsupported == "target_backend":
+        runner.attn_groups = [[SimpleNamespace(backend=AscendAttentionBackend)]]
+    elif unsupported == "mixed_target_backends":
+        runner.attn_groups[0].append(SimpleNamespace(backend=AscendAttentionBackend))
+    elif unsupported.endswith("parallel_size"):
+        setattr(runner.parallel_config, unsupported, 2)
+    elif unsupported == "kv_transfer":
+        runner.vllm_config.kv_transfer_config = object()
+    elif unsupported == "sparse_offload":
+        runner.ascend_config.sparse_kv_offload_config.enabled = True
+    elif unsupported == "adaptive":
+        spec.enable_adaptive_verification = True
+    elif unsupported == "multimodal":
+        runner.model_state.supports_mm_inputs = True
+    elif unsupported == "hybrid":
+        runner.model_state = object.__new__(MambaHybridModelState)
+        runner.model_state.supports_mm_inputs = False
+    elif unsupported == "pp_exact_counts":
+        runner.sync_spec_pp_cpu_counts = True
+    assert runner._can_skip_spec_cpu_length_sync() is False
+
+
 @pytest.mark.parametrize("rejected", [0, 1, 5])
-@pytest.mark.parametrize("draft", ["dflash", "m3_dspark"])
+@pytest.mark.parametrize("draft", ["dflash", "m3_dspark", "mtp_dsa"])
 def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected, draft):
-    runner, output, _ = _device_length_runner() if draft == "dflash" else _m3_device_length_runner()
+    if draft == "dflash":
+        runner, output, _ = _device_length_runner()
+    elif draft == "m3_dspark":
+        runner, output, _ = _m3_device_length_runner()
+    else:
+        runner, output, _ = _mtp_dsa_device_length_runner()
     runner.num_computed_tokens_cpu.fill_(-99)  # An old staging snapshot must never be read.
     runner.input_buffers.seq_lens_cpu.fill_(777)
     runner.req_states.num_computed_tokens_cpu[:] = torch.tensor([100, 200, 0, 0])
