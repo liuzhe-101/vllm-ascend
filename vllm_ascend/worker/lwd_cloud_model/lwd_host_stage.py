@@ -15,12 +15,9 @@ The module has no module-level torch dependency. Buffers are duck-typed through
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
-
-from vllm.lwd_logger import lwd_logger
 
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import ConnectionId
 
@@ -111,16 +108,7 @@ class LwdReqEmbed:
             )
         if end > self._written_hi:
             self._written_hi = end
-        previous = self.recv_rows
         self.recv_rows = max(self.recv_rows, self._written_hi)
-        lwd_logger.debug(
-            "[Lwd][host-stage] ARRIVE req=%s offset=%d rows=%d recv_rows=%d->%d",
-            self.req_id,
-            offset,
-            rows,
-            previous,
-            self.recv_rows,
-        )
 
     def _note_refill_arrival(self, offset: int, rows: int) -> None:
         end = offset + rows
@@ -421,7 +409,6 @@ class LwdHostStager:
         prefix_nonces: list[int] | None = None,
     ) -> list[tuple[LwdBuffer, int, int]]:
         """Allocate request storage and return ``(destination, source, size)`` D2H segments."""
-        started = time.monotonic()
         rows = list(num_tokens_per_req)
         bases = self._validate_plan(
             seqno,
@@ -491,13 +478,6 @@ class LwdHostStager:
             self._batches[seqno] = batch
             self._batch_reqs[seqno] = list(req_ids)
             self._arrival_plan[seqno] = plan
-        lwd_logger.debug(
-            "[Lwd][host-stage] PLAN seqno=%s dur=%.2fms reqs=%d rows=%d",
-            seqno,
-            (time.monotonic() - started) * 1000,
-            len(req_ids),
-            batch.total_rows,
-        )
         return segments
 
     def publish_received(self, seqno: LwdStageKey) -> list[tuple[str, int, int]]:

@@ -546,8 +546,6 @@ class LwdCloudWorker(LwdWorkerBase):
                     release_future = True
                 else:
                     self._early_recv_futures[key] = future
-                    inflight = len(self._early_recv_futures)
-                    queued = len(self._early_recv_pending)
                 if self._early_recv_current_key == key:
                     self._early_recv_current_key = None
             if release_future:
@@ -559,17 +557,6 @@ class LwdCloudWorker(LwdWorkerBase):
                     )
                 blocked.add(fields.connection)
                 continue
-            lwd_logger.info(
-                "[Lwd][pre-recv] SUBMIT connection=%s channel=%s seqno=%d "
-                "num_tokens=%d aux_rows=%d inflight=%d queued=%d",
-                fields.connection,
-                key[1].value,
-                fields.seqno,
-                fields.num_tokens,
-                fields.aux_rows,
-                inflight,
-                queued,
-            )
 
     def _report_irecv_completions(self) -> None:
         """Publish each connection's contiguous completion prefix independently.
@@ -588,7 +575,7 @@ class LwdCloudWorker(LwdWorkerBase):
             pending = sorted(self._early_recv_futures.items(), key=lambda item: (item[0][0], item[0][2]))
         blocked: set[ConnectionId] = set()
         for key, future in pending:
-            connection, channel, seqno = key
+            connection, _, seqno = key
             if connection in blocked or connection in self._early_recv_failed_connections:
                 continue
             done_mq = self._irecv_done_mqs.get(connection)
@@ -629,19 +616,7 @@ class LwdCloudWorker(LwdWorkerBase):
             with self._early_recv_lock:
                 self._early_recv_futures.pop(key, None)
                 self._early_recv_last_delivered[connection] = seqno
-                backlog = len(self._early_recv_report_pending)
                 self._early_recv_report_pending.extend(reports)
-            # Logged at generation, not delivery: the report may still be
-            # parked by a full done MQ; ``backlog`` (reports already waiting
-            # when this one was harvested) is the backlog signal.
-            lwd_logger.info(
-                "[Lwd][pre-recv] REPORT connection=%s channel=%s seqno=%d arrivals=%s backlog=%d",
-                connection,
-                channel.value,
-                seqno,
-                arrived,
-                backlog,
-            )
         # One flush per pass covers the whole pending FIFO in order: last
         # pass's leftovers, this pass's reports, and any error a fail path
         # queued during the loop above.
@@ -697,9 +672,7 @@ class LwdCloudWorker(LwdWorkerBase):
 
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: GrammarOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        _t0 = time.monotonic()
         output = super().sample_tokens(grammar_output)
-        _t_sample = time.monotonic()
         # rank-replay DOWN: send the hidden packet (channel-async,
         # in-stream ordered). The executor output thread harvests each
         # connection's device meta behind its per-step ready event, keeping
@@ -718,12 +691,6 @@ class LwdCloudWorker(LwdWorkerBase):
                 req_ids = payload.req_ids
                 seqno = self._lwd_next_down_seqno(connection)
                 if connection in self._lwd_early_recv_connections:
-                    lwd_logger.info(
-                        "[Lwd][cloud-worker] DOWN send connection=%s seqno=%d numel=%d",
-                        connection,
-                        seqno,
-                        hidden.numel(),
-                    )
                     lwd_get_data_plane().submit_send(
                         LwdTransferRequest(
                             channel=LwdChannelType.DOWN,
@@ -745,15 +712,6 @@ class LwdCloudWorker(LwdWorkerBase):
                 carrier = (meta_dev, seg_lens_host, req_ids, hidden.numel(), seqno, connection)
                 carriers.append(carrier)
                 ready_events[connection] = ready_event
-                lwd_logger.info(
-                    "[Lwd][perf] cloud-step connection=%s seqno=%d sample=%.2f send=%.2f total=%.2fms rows=%d",
-                    connection,
-                    seqno,
-                    (_t_sample - _t0) * 1000,
-                    (time.monotonic() - _t_sample) * 1000,
-                    (time.monotonic() - _t0) * 1000,
-                    hidden.shape[0],
-                )
             if is_driver and output is not None:
                 target = output.get_model_runner_output() if isinstance(output, AsyncModelRunnerOutput) else output
                 target.lwd_down_carriers = carriers

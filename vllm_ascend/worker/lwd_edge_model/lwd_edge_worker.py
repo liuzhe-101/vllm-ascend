@@ -94,27 +94,12 @@ class LwdEdgeWorker(LwdWorkerBase):
         if scheduler_output.finished_req_ids:
             self.model_runner.lwd_release_finished(set(scheduler_output.finished_req_ids))
         if lwd_batch is None:
-            lwd_logger.debug("[lwd-edge] step carries no LWD batch; returning send watermarks")
             return self.model_runner._lwd_watermarked_output()
 
         batch_meta = lwd_batch.batch_meta
         if lwd_batch.batch_type == LwdBatchType.LWD_EMBED:
-            lwd_logger.info(
-                "[Lwd][edge-worker] EMBED seqno=%d reqs=%d tokens=%d has_mrope=%s",
-                lwd_batch.seqno,
-                len(batch_meta.req_ids),
-                sum(len(token_ids) for token_ids in batch_meta.token_ids),
-                batch_meta.has_mrope,
-            )
             return self.model_runner.execute_lwd_embed(lwd_batch.seqno, batch_meta, scheduler_output)
         if lwd_batch.batch_type == LwdBatchType.LWD_UNEMBED:
-            lwd_logger.info(
-                "[Lwd][edge-worker] UNEMBED seqno=%d reqs=%d accepted=%d num_elements=%d",
-                lwd_batch.seqno,
-                len(batch_meta.req_ids),
-                sum(batch_meta.num_accept_tokens),
-                batch_meta.recv_num_elements,
-            )
             result = self.model_runner.execute_lwd_unembed(lwd_batch.seqno, batch_meta)
             # [Lwd][eos-trace] Point C: log rows that declared accepted>0
             # yet received no token backfill (paired with edge-side point B

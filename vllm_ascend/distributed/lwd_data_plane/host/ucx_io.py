@@ -38,14 +38,12 @@ from __future__ import annotations
 import contextlib
 import queue
 import threading
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
 from vllm.logger import logger
-from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm.ucx_channel import (
     LwdHostDoneEvent,
     LwdUcxConfig,
@@ -160,13 +158,6 @@ class LwdNpuUcxChannelIo:
         # Dedicated copy stream for segmented D2H (built at recv-side
         # construction to avoid creating streams on the lib IO thread)
         self._copy_stream: torch.npu.Stream | None = torch.npu.Stream() if config.op == "recv" else None
-        # First-frame delimitation traces (lwd_logger INFO, silent by default:
-        # VLLM_LWD_LOG_LEVEL=info turns them on), once per IO each
-        self._tr_submit_send = True
-        self._tr_send_done = True
-        self._tr_d2h = True
-        self._tr_submit_recv = True
-        self._tr_recv_done = True
 
     # ------------------------------------------------------------------ #
     # Queue call surface                                                  #
@@ -212,16 +203,6 @@ class LwdNpuUcxChannelIo:
         # half-written bytes under back-to-back submits.
         producer = torch.npu.current_stream()
         self._stream.wait_stream(producer)
-        if self._tr_submit_send:
-            self._tr_submit_send = False
-            lwd_logger.info(
-                "[ucx-trace] %s SUBMIT_SEND seqno=%s payload=%dB aux=%dB sq=%d",
-                self.tag,
-                seqno,
-                self._nbytes(tensor),
-                (self._nbytes(aux_tensor) if aux_tensor is not None else 0),
-                self._sq.qsize(),
-            )
         self._sq.put((seqno, tensor, aux_tensor, future))
 
     def submit_recv(
@@ -235,17 +216,6 @@ class LwdNpuUcxChannelIo:
         post_h2d: Any = None,
     ) -> None:
         tag = seqno if seqno is not None else _NO_SEQNO_TAG
-        if self._tr_submit_recv:
-            self._tr_submit_recv = False
-            lwd_logger.info(
-                "[ucx-trace] %s SUBMIT_RECV seqno=%s tag=%d numel=%s aux_numel=%s stage=%s",
-                self.tag,
-                seqno,
-                tag,
-                buffer.numel(),  # symbolic-meta-ok: log-only size, not a meta shape
-                aux_buffer.numel() if aux_buffer is not None else 0,  # symbolic-meta-ok: log-only size
-                req.stage_segments is not None,
-            )
         self._ch.recv(tag, cb=self._recv_cb(buffer, aux_buffer, future, req, post_h2d))
 
     def add_skipped(self, seqno: int) -> None:
@@ -310,7 +280,6 @@ class LwdNpuUcxChannelIo:
         sent = False
         try:
             tag = seqno if seqno is not None else _NO_SEQNO_TAG
-            t0 = time.monotonic()
             with torch.inference_mode(), torch.npu.stream(self._stream):
                 mv = memoryview(stg.buf)
                 dst = torch.frombuffer(mv[:payload_bytes], dtype=tensor.dtype)
@@ -318,16 +287,6 @@ class LwdNpuUcxChannelIo:
                 if aux_bytes:
                     adst = torch.frombuffer(mv[payload_bytes:total], dtype=aux_tensor.dtype)
                     adst.copy_(aux_tensor.reshape(adst.shape))
-            if self._tr_d2h:
-                self._tr_d2h = False
-                lwd_logger.info(
-                    "[ucx-trace] %s SEND_D2H seqno=%s dur=%.1fms "
-                    "(copy returned means host-readable; no such line = "
-                    "stuck in D2H or staging acquire)",
-                    self.tag,
-                    seqno,
-                    (time.monotonic() - t0) * 1000,
-                )
             event = LwdHostDoneEvent()
             # bind BEFORE send: the handle must be in place before the
             # completion callback (IO thread) sets the event.
@@ -340,9 +299,6 @@ class LwdNpuUcxChannelIo:
 
     def _send_done(self, event: LwdHostDoneEvent, stg: Any, future: Any) -> Callable[[Any], None]:
         def cb(op) -> None:  # noqa: ANN001 - LwdUcxOp (lib IO thread)
-            if self._tr_send_done:
-                self._tr_send_done = False
-                lwd_logger.info("[ucx-trace] %s SEND_DONE tag=%d size=%s err=%r", self.tag, op.tag, op.size, op.error)
             # op completion = data handed over: return the staging block
             # to the library pool.
             self._ch.release_staging(stg)
@@ -373,15 +329,6 @@ class LwdNpuUcxChannelIo:
         tag_str = self.tag
 
         def cb(op) -> None:  # noqa: ANN001 - LwdUcxOp (lib IO thread)
-            if self._tr_recv_done:
-                self._tr_recv_done = False
-                lwd_logger.info(
-                    "[ucx-trace] %s RECV_DONE tag=%d len=%s err=%r",
-                    tag_str,
-                    op.tag,
-                    len(op.data) if op.data is not None else None,
-                    op.error,
-                )
             if op.error is not None:
                 with contextlib.suppress(Exception):
                     future._finalize(error=op.error)

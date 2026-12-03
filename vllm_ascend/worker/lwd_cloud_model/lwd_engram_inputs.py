@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
-from vllm.lwd_logger import lwd_logger
 
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
 from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import LWD_NO_EMBED_ROW, LwdEmbedLookup
@@ -284,18 +283,6 @@ class LwdEngramInputs:
             )
         record.tail_cells[mine] = ids
         record.tail_filled[mine] = True
-        if record.tail_complete:
-            # Paired with the edge's "[engram] edge tail" line: the ids the
-            # cloud recovers have to be the ids the edge hashed, or the
-            # look-back window lands on wrong table rows, which nothing but
-            # the accuracy would show. Debug, not info: one line per request,
-            # carrying prompt ids.
-            lwd_logger.debug(
-                "[engram] cloud tail req=%s prompt=%d ids=%s",
-                req_id,
-                prompt_len,
-                record.tail_cells.tolist(),
-            )
 
     def _image_spans(self, req_id: str, prompt_len: int, spans: list[int]) -> np.ndarray:
         """Validated int64 ``[num_spans, 3]`` of ``(start, length, token_id)``.
@@ -427,20 +414,6 @@ class LwdEngramInputs:
         live = (starts >= prompt_lens) & (tail_index >= 0)
         tail_index.clamp_(0, depth - 1)
         window[:num_reqs] = torch.where(live, cells.gather(1, tail_index), _LWD_NO_WINDOW_CELL)
-        # Where the edge's tail ids actually land. The ids can travel intact
-        # and still be read at the wrong column if `tail_index` is off, which
-        # no other log would show; only requests on their tail are listed.
-        # `live` is per cell, so reduce it to one flag per request first.
-        # Debug, not info: one line per request on its tail, every step.
-        for index in live.any(dim=1).nonzero().flatten().tolist():
-            lwd_logger.debug(
-                "[engram] cloud window req=%s start=%d prompt=%d tail_index=%s cells=%s",
-                batch.req_ids[index],
-                int(starts[index, 0]),
-                int(prompt_lens[index, 0]),
-                tail_index[index].tolist(),
-                window[index].tolist(),
-            )
         return window
 
     def _window_host(self, batch: LwdEngramBatchView) -> np.ndarray | None:

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import time
 from collections import deque
 from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING
@@ -215,9 +214,7 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
         self._lwd_register_engram_prompts(scheduler_output)
         # Flatten all requests' prompt tokens into one batch (order = req_ids).
         flat_token_ids = [tid for token_ids in batch_meta.token_ids for tid in token_ids]
-        lwd_logger.debug("[Lwd][edge-worker] embed token_ids=%s", flat_token_ids)
         token_ids_tensor = self._lwd_embed_ids_h2d(flat_token_ids)
-        _t0 = time.monotonic()
         # Multimodal merge: when any request in the batch carries mm data,
         # collect vision-tower embeds for this chunk window + build the
         # is_multimodal mask and take the model's native embed_input_ids
@@ -231,7 +228,6 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
             )
         else:
             embeds = model.embed_input_ids(token_ids_tensor)  # (total_N, H)
-        _t_fwd = time.monotonic()
         payload = self._lwd_build_up_payload(seqno, embeds, flat_token_ids, batch_meta)
 
         # mrope positions ride the control plane with the RangeNotify
@@ -249,19 +245,6 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
             seqno=seqno,
         )
         self._lwd_submit_up_send(request)
-        # [Lwd][perf] TTFT probes: forward = the embed forward;
-        # submit_send = snapshot clone + broadcast submit (including the
-        # bridge's handle.wait) — if the UP world broadcast is waiting on
-        # the cloud's enqueue, this segment grows visibly (direct evidence
-        # of chunk-level lockstep)
-        lwd_logger.debug(
-            "[Lwd][perf] embed seqno=%s forward=%.2f submit_send=%.2f total=%.2fms tokens=%d",
-            seqno,
-            (_t_fwd - _t0) * 1000,
-            (time.monotonic() - _t_fwd) * 1000,
-            (time.monotonic() - _t0) * 1000,
-            len(flat_token_ids),
-        )
         return self._lwd_watermarked_output(connection)
 
     def _lwd_build_up_payload(
@@ -279,14 +262,6 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
             expert_ids = torch.stack([table[cpu_ids] for table in self.tid2eid_tables], dim=1)
         engram_hashes = self._lwd_engram_hashes(batch_meta) if self.engram_hasher is not None else None
         payload = layout.pack(embeds, expert_ids, engram_hashes)
-        if expert_ids is not None or engram_hashes is not None:
-            lwd_logger.info(
-                "[lwd-edge] UP id-derived segments seqno=%d experts=%s engram=%s payload_numel=%d",
-                seqno,
-                None if expert_ids is None else tuple(expert_ids.shape),
-                None if engram_hashes is None else tuple(engram_hashes.shape),
-                payload.numel(),
-            )
         return payload
 
     def _lwd_register_engram_prompts(self, scheduler_output: SchedulerOutput) -> None:
@@ -331,7 +306,6 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
         if not batch_meta.req_ids:
             return self._lwd_watermarked_output()
 
-        _t0 = time.monotonic()
         recv_future = self.worker.comm_service.submit_recv(
             LwdTransferRequest(
                 channel=LwdChannelType.DOWN,
@@ -343,19 +317,16 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
                 seqno=seqno,
             )
         )
-        _t_post = time.monotonic()
         # wait_on_current_stream: device-ordered wait; the host never blocks
         recv_future.wait_on_current_stream()
         result = recv_future.result()
         result.tensor.record_stream(torch.npu.current_stream())
-        _t_tensor = time.monotonic()
         hidden_size = self.model_config.get_hidden_size()
         hidden_states = result.tensor.view(-1, hidden_size)  # (rows_total, H)
         # lm_head must not be called directly (ParallelLMHead.forward
         # forces the sampler path); compute_logits is the standard
         # interface present on both wrapper and monolithic models.
         logits = model.compute_logits(hidden_states)  # (rows_total, V)
-        _t_lm = time.monotonic()
         # L5 parity check: the first row's top-20 compared entrywise
         # against the cloud sampler's [layer-trace] top-20 — any rank
         # swap is a direct view of replay drift.
@@ -382,23 +353,6 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
         for accept, ranks in zip(batch_meta.num_accept_tokens, batch_meta.top_id_ths):
             sampled_token_ids.append(flat_ids[off : off + accept])
             off += len(ranks)
-        _t_sel = time.monotonic()
-        # [Lwd][perf] Temporary probes attributing single-request latency:
-        # post_recv = posting the irecv; wait_tensor = waiting for the
-        # tensor to land (network); lm_head = the vocabulary forward
-        # (weight bandwidth); select = argsort name lookup (.item sync);
-        # total = the whole edge tail
-        lwd_logger.info(
-            "[Lwd][perf] unembed seqno=%s post_recv=%.2f wait_tensor=%.2f "
-            "lm_head=%.2f select=%.2f total=%.2fms reqs=%d",
-            seqno,
-            (_t_post - _t0) * 1000,
-            (_t_tensor - _t_post) * 1000,
-            (_t_lm - _t_tensor) * 1000,
-            (_t_sel - _t_lm) * 1000,
-            (_t_sel - _t0) * 1000,
-            len(batch_meta.req_ids),
-        )
         output = self._lwd_watermarked_output()
         output.req_ids = batch_meta.req_ids
         output.req_id_to_index = {req_id: index for index, req_id in enumerate(batch_meta.req_ids)}
