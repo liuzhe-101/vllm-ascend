@@ -1161,7 +1161,8 @@ class NPUModelRunner(GPUModelRunner):
         _debug_prep_t_end = time.monotonic()
         lwd_logger.info(
             "[Lwd][perf][DEBUG] npu-prep-split ts=%.3f reqs=%d tokens=%d "
-            "has_prefill=%d seq_lens_cpu=%.2f idx_h2d=%.2f attn_state=%.2f "
+            "has_prefill=%d seq_lens_cpu=%.2f seq_sync=%.2f dev_fwd=%.2f "
+            "dev_sample=%.2f idx_h2d=%.2f attn_state=%.2f "
             "qsl=%.2f expand=%.2f pos=%.2f combine=%.2f construct=%.2f "
             "total=%.2fms session=ucx-itl-degradation run=pre-fix h=A "
             "loc=npu-prep-split",
@@ -1170,6 +1171,9 @@ class NPUModelRunner(GPUModelRunner):
             num_tokens,
             int(batch_req_state.has_prefill),
             (_debug_prep_t_seq - _debug_prep_t0) * 1000,
+            getattr(self, "_debug_v2_seq_sync_ms", 0.0),
+            getattr(self, "_debug_v2_dev_fwd_ms", 0.0),
+            getattr(self, "_debug_v2_dev_sample_ms", 0.0),
             (_debug_prep_t_idx - _debug_prep_t_seq) * 1000,
             (_debug_prep_t_attn_state - _debug_prep_t_idx) * 1000,
             (_debug_prep_t_qsl - _debug_prep_t_attn_state) * 1000,
@@ -1446,6 +1450,14 @@ class NPUModelRunner(GPUModelRunner):
 
         # Non-last PP stages receive rejections without owning a speculator.
         if self.speculator is not None or self.sync_spec_pp_cpu_counts:
+            # #region debug-point A:npu-dev-sample-event
+            # Recorded on the default stream BEFORE the D2H wait_stream
+            # snapshot, so the next-step synchronize guarantees completion;
+            # elapsed(ev1, ev2) then yields the device-side sample/verify span
+            # (including the LWD DOWN pack kernels) without extra blocking.
+            self._debug_v2_dev_ev2 = torch.cuda.Event()
+            self._debug_v2_dev_ev2.record()
+            # #endregion
             self._copy_num_computed_tokens_to_cpu()
 
     def postprocess_num_computed_tokens(self, input_batch: AscendInputBatch) -> None:
@@ -1480,6 +1492,8 @@ class NPUModelRunner(GPUModelRunner):
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
         self._debug_v2_seq_sync_ms = 0.0
+        self._debug_v2_dev_fwd_ms = 0.0
+        self._debug_v2_dev_sample_ms = 0.0
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
             _debug_seq_sync_start = time.monotonic()
@@ -1488,6 +1502,19 @@ class NPUModelRunner(GPUModelRunner):
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
+            # #region debug-point A:npu-dev-elapsed
+            # The D2H waited for the whole default stream, so the previous
+            # step's ev0/ev1/ev2 are complete here; consume them once.
+            dev_ev0 = getattr(self, "_debug_v2_dev_ev0", None)
+            dev_ev1 = getattr(self, "_debug_v2_dev_ev1", None)
+            dev_ev2 = getattr(self, "_debug_v2_dev_ev2", None)
+            if dev_ev0 is not None and dev_ev1 is not None and dev_ev2 is not None:
+                self._debug_v2_dev_fwd_ms = dev_ev0.elapsed_time(dev_ev1)
+                self._debug_v2_dev_sample_ms = dev_ev1.elapsed_time(dev_ev2)
+                self._debug_v2_dev_ev0 = None
+                self._debug_v2_dev_ev1 = None
+                self._debug_v2_dev_ev2 = None
+            # #endregion
 
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
