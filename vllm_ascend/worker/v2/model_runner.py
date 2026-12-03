@@ -883,6 +883,14 @@ class NPUModelRunner(GPUModelRunner):
         npu attention backends need seq_lens_cpu to work, so we prepare
         seq_lens_cpu here.
         """
+        # #region debug-point A:npu-prep-split
+        # Sub-span attribution for the prep_inputs= field of v2-generic-forward.
+        # Both centralized and LWD cloud runs execute this shared code, so the
+        # per-sub-span deltas localize the decode-step gap. h2d/idx_h2d/combine
+        # covering a drain wait (pageable H2D serializing with the compute
+        # stream) shows up as a large sub-span, not as host Python.
+        _debug_prep_t0 = time.monotonic()
+        # #endregion
         self._check_finegrained_tp_graph_step(batch_desc.cg_mode)
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
@@ -898,10 +906,16 @@ class NPUModelRunner(GPUModelRunner):
         req_ids = batch_req_state.req_ids
 
         self._update_seq_lens_cpu(scheduler_output, req_ids)
+        # #region debug-point A:npu-prep-split
+        _debug_prep_t_seq = time.monotonic()
+        # #endregion
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
         idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        # #region debug-point A:npu-prep-split
+        _debug_prep_t_idx = time.monotonic()
+        # #endregion
         num_reqs = len(req_ids)
 
         num_valid_tokens = num_scheduled_tokens_np
@@ -921,6 +935,9 @@ class NPUModelRunner(GPUModelRunner):
             num_valid_tokens,
             kv_cache_config=self.kv_cache_config,
         )
+        # #region debug-point A:npu-prep-split
+        _debug_prep_t_attn_state = time.monotonic()
+        # #endregion
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
@@ -1006,11 +1023,17 @@ class NPUModelRunner(GPUModelRunner):
 
             query_start_loc = self.input_buffers.query_start_loc
             async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+        # #region debug-point A:npu-prep-split
+        _debug_prep_t_qsl = time.monotonic()
+        # #endregion
 
         if draft_tokens:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
                 idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
             )
+        # #region debug-point A:npu-prep-split
+        _debug_prep_t_expand = time.monotonic()
+        # #endregion
 
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
@@ -1039,6 +1062,9 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.positions,
             self.input_buffers.seq_lens,
         )
+        # #region debug-point A:npu-prep-split
+        _debug_prep_t_pos = time.monotonic()
+        # #endregion
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
@@ -1064,6 +1090,9 @@ class NPUModelRunner(GPUModelRunner):
             total_num_logits,
             self.model_state.num_new_sampled_tokens_per_step,
         )
+        # #region debug-point A:npu-prep-split
+        _debug_prep_t_combine = time.monotonic()
+        # #endregion
 
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
@@ -1128,7 +1157,29 @@ class NPUModelRunner(GPUModelRunner):
 
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
-
+        # #region debug-point A:npu-prep-split
+        _debug_prep_t_end = time.monotonic()
+        lwd_logger.info(
+            "[Lwd][perf][DEBUG] npu-prep-split ts=%.3f reqs=%d tokens=%d "
+            "has_prefill=%d seq_lens_cpu=%.2f idx_h2d=%.2f attn_state=%.2f "
+            "qsl=%.2f expand=%.2f pos=%.2f combine=%.2f construct=%.2f "
+            "total=%.2fms session=ucx-itl-degradation run=pre-fix h=A "
+            "loc=npu-prep-split",
+            _debug_prep_t_end,
+            num_reqs,
+            num_tokens,
+            int(batch_req_state.has_prefill),
+            (_debug_prep_t_seq - _debug_prep_t0) * 1000,
+            (_debug_prep_t_idx - _debug_prep_t_seq) * 1000,
+            (_debug_prep_t_attn_state - _debug_prep_t_idx) * 1000,
+            (_debug_prep_t_qsl - _debug_prep_t_attn_state) * 1000,
+            (_debug_prep_t_expand - _debug_prep_t_qsl) * 1000,
+            (_debug_prep_t_pos - _debug_prep_t_expand) * 1000,
+            (_debug_prep_t_combine - _debug_prep_t_pos) * 1000,
+            (_debug_prep_t_end - _debug_prep_t_combine) * 1000,
+            (_debug_prep_t_end - _debug_prep_t0) * 1000,
+        )
+        # #endregion
         return input_batch
 
     def prepare_inputs(
