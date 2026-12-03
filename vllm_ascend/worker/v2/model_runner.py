@@ -1452,11 +1452,18 @@ class NPUModelRunner(GPUModelRunner):
         if self.speculator is not None or self.sync_spec_pp_cpu_counts:
             # #region debug-point A:npu-dev-sample-event
             # Recorded on the default stream BEFORE the D2H wait_stream
-            # snapshot, so the next-step synchronize guarantees completion;
-            # elapsed(ev1, ev2) then yields the device-side sample/verify span
-            # (including the LWD DOWN pack kernels) without extra blocking.
-            self._debug_v2_dev_ev2 = torch.cuda.Event()
-            self._debug_v2_dev_ev2.record()
+            # snapshot, so a later synchronize guarantees completion. Queue
+            # the matching forward pair as a (ev0, ev1, ev2) span; elapsed is
+            # read by the consumer via query(), never assumed.
+            dev_pair = getattr(self, "_debug_v2_dev_pair", None)
+            if dev_pair is not None:
+                dev_ev2 = torch.cuda.Event()
+                dev_ev2.record()
+                if not hasattr(self, "_debug_v2_dev_spans"):
+                    self._debug_v2_dev_spans = []
+                self._debug_v2_dev_spans.append((dev_pair[0], dev_pair[1], dev_ev2))
+                del self._debug_v2_dev_spans[:-8]
+                self._debug_v2_dev_pair = None
             # #endregion
             self._copy_num_computed_tokens_to_cpu()
 
@@ -1492,8 +1499,8 @@ class NPUModelRunner(GPUModelRunner):
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
         self._debug_v2_seq_sync_ms = 0.0
-        self._debug_v2_dev_fwd_ms = 0.0
-        self._debug_v2_dev_sample_ms = 0.0
+        self._debug_v2_dev_fwd_ms = -1.0
+        self._debug_v2_dev_sample_ms = -1.0
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
             _debug_seq_sync_start = time.monotonic()
@@ -1503,17 +1510,21 @@ class NPUModelRunner(GPUModelRunner):
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
             # #region debug-point A:npu-dev-elapsed
-            # The D2H waited for the whole default stream, so the previous
-            # step's ev0/ev1/ev2 are complete here; consume them once.
-            dev_ev0 = getattr(self, "_debug_v2_dev_ev0", None)
-            dev_ev1 = getattr(self, "_debug_v2_dev_ev1", None)
-            dev_ev2 = getattr(self, "_debug_v2_dev_ev2", None)
-            if dev_ev0 is not None and dev_ev1 is not None and dev_ev2 is not None:
-                self._debug_v2_dev_fwd_ms = dev_ev0.elapsed_time(dev_ev1)
-                self._debug_v2_dev_sample_ms = dev_ev1.elapsed_time(dev_ev2)
-                self._debug_v2_dev_ev0 = None
-                self._debug_v2_dev_ev1 = None
-                self._debug_v2_dev_ev2 = None
+            # Consume one completed span (query() is non-blocking; incomplete
+            # spans stay queued for a later step). A pair mismatched by step
+            # pipelining raises on elapsed_time; the span is then dropped with
+            # -1.0 sentinels instead of killing the worker (probe must be
+            # fail-open, unlike production code).
+            dev_spans = getattr(self, "_debug_v2_dev_spans", None)
+            if dev_spans:
+                dev_ev0, dev_ev1, dev_ev2 = dev_spans[0]
+                if dev_ev0.query() and dev_ev1.query() and dev_ev2.query():
+                    try:
+                        self._debug_v2_dev_fwd_ms = dev_ev0.elapsed_time(dev_ev1)
+                        self._debug_v2_dev_sample_ms = dev_ev1.elapsed_time(dev_ev2)
+                    except RuntimeError:
+                        pass
+                    dev_spans.pop(0)
             # #endregion
 
         # Without a CPU consumer, retain the upstream optimistic upper bound.
