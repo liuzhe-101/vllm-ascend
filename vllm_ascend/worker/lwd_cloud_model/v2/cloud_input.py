@@ -1,11 +1,13 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+import time
 from typing import Any
 
 import torch
 from vllm.config import VllmConfig
 from vllm.config.lwd import LwdConnectionId
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.worker.gpu.lwd.cloud_input import (
     LwdCloudBatchView,
     LwdCloudInputAssembler,
@@ -171,9 +173,24 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         next_prompt_embeds: torch.Tensor,
         input_ids: torch.Tensor | None = None,
     ) -> None:
+        # #region debug-point A:lwd-hash-batch
+        _debug_t_hash = time.monotonic()
+        # #endregion
         super().stage_prompt_window(view, inputs_embeds, next_prompt_embeds, input_ids)
         # Populate request expert IDs from the received windows before reading them.
         self._prepare_hash_batch(view, input_ids)
+        # #region debug-point A:lwd-hash-batch
+        if self.lwd_hash_state is not None:
+            _debug_t_hash_done = time.monotonic()
+            lwd_logger.info(
+                "[Lwd][perf][DEBUG] lwd-hash-batch ts=%.3f step_tokens=%d "
+                "total=%.2fms session=ucx-itl-degradation run=pre-fix h=A "
+                "loc=lwd-hash-batch",
+                _debug_t_hash_done,
+                self._lwd_hash_step_tokens or 0,
+                (_debug_t_hash_done - _debug_t_hash) * 1000,
+            )
+        # #endregion
 
     def _prepare_hash_batch(self, view: LwdCloudBatchView, input_ids: torch.Tensor | None) -> None:
         if self.lwd_hash_state is None:

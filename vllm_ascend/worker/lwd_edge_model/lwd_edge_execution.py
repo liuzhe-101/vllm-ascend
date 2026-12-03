@@ -243,6 +243,7 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
             cloud_id=connection.cloud_id,
             tensor=payload,
             seqno=seqno,
+            debug_req_ids=tuple(batch_meta.req_ids),
         )
         self._lwd_submit_up_send(request)
         return self._lwd_watermarked_output(connection)
@@ -315,6 +316,7 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
                 edge_id=connection.edge_id,
                 cloud_id=connection.cloud_id,
                 seqno=seqno,
+                debug_req_ids=tuple(batch_meta.req_ids),
             )
         )
         # wait_on_current_stream: device-ordered wait; the host never blocks

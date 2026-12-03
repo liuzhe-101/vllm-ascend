@@ -192,6 +192,9 @@ class LwdCloudWorker(LwdWorkerBase):
     # ------------------------------------------------------------------ #
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        # #region debug-point B:cloud-execute-start
+        _debug_cloud_execute_start = time.monotonic()
+        # #endregion
         self._lwd_up_post_recvs(scheduler_output)
 
         # finished_req_ids releases runner and host-stage request state.
@@ -199,7 +202,24 @@ class LwdCloudWorker(LwdWorkerBase):
             self._lwd_cloud_flush_finished(scheduler_output.finished_req_ids)
 
         lwd_get_data_plane().poll_completions()  # lazy keepalive reap
-        return super().execute_model(scheduler_output)
+        output = super().execute_model(scheduler_output)
+        # #region debug-point B:cloud-execute-summary
+        _debug_cloud_execute_end = time.monotonic()
+        _debug_lwd_batch = getattr(scheduler_output, "lwd_batch", None)
+        _debug_cloud_seqno = _debug_lwd_batch.seqno if _debug_lwd_batch is not None else -1
+        lwd_logger.info(
+            "[Lwd][perf][DEBUG] cloud-execute start_ts=%.3f end_ts=%.3f seqno=%d "
+            "req_ids=%s tokens=%d total=%.2fms session=ucx-itl-degradation "
+            "run=pre-fix h=B loc=cloud-worker-execute",
+            _debug_cloud_execute_start,
+            _debug_cloud_execute_end,
+            _debug_cloud_seqno,
+            ",".join(scheduler_output.num_scheduled_tokens),
+            scheduler_output.total_num_scheduled_tokens,
+            (_debug_cloud_execute_end - _debug_cloud_execute_start) * 1000,
+        )
+        # #endregion
+        return output
 
     def _lwd_up_post_recvs(self, scheduler_output: SchedulerOutput) -> None:
         """Apply abort notices carried by normal or abort-only scheduler batches."""
@@ -257,6 +277,7 @@ class LwdCloudWorker(LwdWorkerBase):
             num_elements=self._lwd_up_layout.numel(fields.num_tokens),
             seqno=fields.seqno,
             aux_num_elements=fields.aux_rows * 3,
+            debug_req_ids=tuple(fields.req_ids),
             recv_buffer=recv_buffer,
             stage_segments=stage_segments,
         )
@@ -701,6 +722,7 @@ class LwdCloudWorker(LwdWorkerBase):
                             cloud_id=connection.cloud_id,
                             tensor=hidden,
                             seqno=seqno,
+                            debug_req_ids=tuple(req_ids),
                         )
                     )
                 if not is_driver:
