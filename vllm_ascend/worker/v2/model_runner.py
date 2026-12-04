@@ -811,7 +811,9 @@ class NPUModelRunner(GPUModelRunner):
                     os.makedirs(out, exist_ok=True)
                     self._debug_profiler_out = out
                     self._debug_profiler_stop_step = 75
-                    self._debug_step_profiler = profile()
+                    self._debug_step_profiler = profile(
+                        activities=["CPU", "NPU"],
+                    )
                     self._debug_step_profiler.start()
                     _debug_profiler = self._debug_step_profiler
                     lwd_logger.info(
@@ -825,10 +827,8 @@ class NPUModelRunner(GPUModelRunner):
                 if self._debug_profiler_step >= self._debug_profiler_stop_step:
                     _debug_profiler.stop()
                     self._debug_step_profiler = None
-                    # Primary channel: aggregate straight from the profiler
-                    # object; no file round-trip, always reaches the engine log.
-                    self._debug_profiler_log_key_averages(_debug_profiler)
-                    # Optional deep-dive artifact; failures only warn.
+                    # on_trace_ready only fires with a schedule; export the
+                    # trace explicitly after stop.
                     try:
                         _debug_profiler.export_chrome_trace(
                             os.path.join(
@@ -836,34 +836,64 @@ class NPUModelRunner(GPUModelRunner):
                                 f"dev{torch.npu.current_device()}.json",
                             )
                         )
+                        lwd_logger.info(
+                            "[Lwd][perf][DEBUG] step-profiler trace path=%s "
+                            "loc=step-profiler",
+                            os.path.join(
+                                self._debug_profiler_out,
+                                f"dev{torch.npu.current_device()}.json",
+                            ),
+                        )
                     except Exception as exc:  # noqa: BLE001
-                        logger.warning("[step-profiler] trace export failed: %r", exc)
+                        lwd_logger.warning("step-profiler trace export failed: %r", exc)
+                    self._debug_profiler_dump_summary(self._debug_profiler_out)
+                    lwd_logger.info(
+                        "[Lwd][perf][DEBUG] step-profiler done step=%d out=%s "
+                        "loc=step-profiler",
+                        self._debug_profiler_step,
+                        self._debug_profiler_out,
+                    )
         # #endregion
         return output
 
-    def _debug_profiler_log_key_averages(self, profiler: Any) -> None:
-        """Log the recorded kernel durations by name via key_averages.
+    def _debug_profiler_dump_summary(self, out: str) -> None:
+        """Log the recorded kernel durations by name.
 
-        EXPERIMENT(lwd decode-gap): compare cloud vs centralized tables to
-        locate the ~8ms/step device delta. Reads the in-memory profiler
-        table (no file dependency). Remove after the measurement round.
+        EXPERIMENT(lwd decode-gap): compare cloud vs centralized summaries to
+        locate the ~8ms/step device delta. Remove after the measurement round.
         """
-        rows = []
+        import json
+
+        trace_path = os.path.join(out, f"dev{torch.npu.current_device()}.json")
+        # export_chrome_trace returns before the background writer creates the
+        # file; poll briefly for it instead of failing the summary.
+        for _ in range(30):
+            if os.path.exists(trace_path):
+                break
+            time.sleep(0.5)
         try:
-            averages = profiler.key_averages()
-            for item in averages:
-                device_time = getattr(item, "device_time_total", 0) or getattr(
-                    item, "self_device_time_total", 0
-                )
-                if device_time > 0:
-                    rows.append((device_time, item.count, item.key))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[step-profiler] key_averages failed: %r", exc)
+            with open(trace_path, encoding="utf-8") as f:
+                trace = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("step-profiler summary skipped: %r", exc)
             return
-        rows.sort(key=lambda row: -row[0])
-        logger.info("[step-profiler] dev=%d kernels=%d top25:", torch.npu.current_device(), len(rows))
-        for device_time, count, name in rows[:25]:
-            logger.info("[step-profiler] %10.0fus %6d  %s", device_time, count, name)
+        aggregated: dict[str, list] = {}
+        for event in trace.get("traceEvents", []):
+            if event.get("cat") not in ("kernel", "Kernel", "npcpu_op"):
+                continue
+            name = event.get("name", "")
+            entry = aggregated.setdefault(name, [0, 0.0])
+            entry[0] += 1
+            entry[1] += float(event.get("dur", 0))
+        for name, (count, total_us) in sorted(
+            aggregated.items(), key=lambda item: -item[1][1]
+        )[:25]:
+            logger.info(
+                "[step-profiler] %10.0fus %6d  %s",
+                total_us,
+                count,
+                name,
+            )
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
         """Write draft KV on P, then let D pull the exact allocated cache pages."""
