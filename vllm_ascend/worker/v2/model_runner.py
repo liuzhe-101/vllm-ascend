@@ -865,10 +865,16 @@ class NPUModelRunner(GPUModelRunner):
         import json
 
         trace_path = os.path.join(out, f"dev{torch.npu.current_device()}.json")
+        # export_chrome_trace returns before the background writer creates the
+        # file; poll briefly for it instead of failing the summary.
+        for _ in range(30):
+            if os.path.exists(trace_path):
+                break
+            time.sleep(0.5)
         try:
             with open(trace_path, encoding="utf-8") as f:
                 trace = json.load(f)
-        except OSError as exc:
+        except (OSError, json.JSONDecodeError) as exc:
             lwd_logger.warning("step-profiler summary skipped: %r", exc)
             return
         # Key events take effect after stop(); the file may still be writing.
