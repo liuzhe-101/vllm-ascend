@@ -813,9 +813,6 @@ class NPUModelRunner(GPUModelRunner):
                     self._debug_profiler_stop_step = 75
                     self._debug_step_profiler = profile(
                         activities=["CPU", "NPU"],
-                        on_trace_ready=lambda p: p.export_chrome_trace(
-                            os.path.join(out, f"dev{torch.npu.current_device()}.json")
-                        ),
                     )
                     self._debug_step_profiler.start()
                     _debug_profiler = self._debug_step_profiler
@@ -830,6 +827,25 @@ class NPUModelRunner(GPUModelRunner):
                 if self._debug_profiler_step >= self._debug_profiler_stop_step:
                     _debug_profiler.stop()
                     self._debug_step_profiler = None
+                    # on_trace_ready only fires with a schedule; export the
+                    # trace explicitly after stop.
+                    try:
+                        _debug_profiler.export_chrome_trace(
+                            os.path.join(
+                                self._debug_profiler_out,
+                                f"dev{torch.npu.current_device()}.json",
+                            )
+                        )
+                        lwd_logger.info(
+                            "[Lwd][perf][DEBUG] step-profiler trace path=%s "
+                            "loc=step-profiler",
+                            os.path.join(
+                                self._debug_profiler_out,
+                                f"dev{torch.npu.current_device()}.json",
+                            ),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        lwd_logger.warning("step-profiler trace export failed: %r", exc)
                     self._debug_profiler_dump_summary(self._debug_profiler_out)
                     lwd_logger.info(
                         "[Lwd][perf][DEBUG] step-profiler done step=%d out=%s "
