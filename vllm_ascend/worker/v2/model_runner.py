@@ -796,47 +796,43 @@ class NPUModelRunner(GPUModelRunner):
                 _debug_npu_v2_total_ms,
             )
             # EXPERIMENT(lwd decode-gap): torch_npu profiler window around real
-            # execute_model steps. Manual start/stop (no schedule state machine:
-            # stopping from RECORD state with a schedule deadlocked the engine,
-            # losing the trace). Start on step SKIP+1, stop right after step
-            # SKIP+RECORD, dump the chrome trace inline in on_trace_ready plus a
-            # kernel-duration summary under /root/. Remove after the round.
+            # execute_model steps. Hardcoded: skip 60 steps (prefill + capture
+            # + first decode batch warmup), record 15 steps, dump a chrome
+            # trace plus a kernel-duration summary per device under /root/.
+            # Remove after the measurement round.
             _debug_profiler = getattr(self, "_debug_step_profiler", None)
             if _debug_profiler is None:
-                self._debug_profiler_step = getattr(self, "_debug_profiler_step", 0) + 1
-                if self._debug_profiler_step == 61:
-                    out = f"/root/lwd_prof_{self.__class__.__name__}"
-                    from torch_npu.profiler import profile
+                skip = 60
+                record = 15
+                out = f"/root/lwd_prof_{self.__class__.__name__}"
+                from torch_npu.profiler import profile, schedule
 
-                    os.makedirs(out, exist_ok=True)
-                    self._debug_profiler_out = out
-                    self._debug_profiler_stop_step = 75
-                    self._debug_step_profiler = profile(
-                        activities=["CPU", "NPU"],
-                        on_trace_ready=lambda p: p.export_chrome_trace(
-                            os.path.join(out, f"dev{torch.npu.current_device()}.json")
-                        ),
-                    )
-                    self._debug_step_profiler.start()
-                    _debug_profiler = self._debug_step_profiler
-                    lwd_logger.info(
-                        "[Lwd][perf][DEBUG] step-profiler start step=%d out=%s "
-                        "loc=step-profiler",
-                        self._debug_profiler_step,
-                        out,
-                    )
-            else:
+                self._debug_profiler_skip = skip
+                self._debug_profiler_record = record
+                self._debug_profiler_out = out
+                self._debug_step_profiler = profile(
+                    activities=["CPU", "NPU"],
+                    schedule=schedule(wait=0, warmup=0, active=record, repeat=1),
+                    on_trace_ready=lambda p: p.export_chrome_trace(
+                        os.path.join(out, f"dev{torch.npu.current_device()}.json")
+                    ),
+                )
+                os.makedirs(out, exist_ok=True)
+                self._debug_step_profiler.start()
+                _debug_profiler = self._debug_step_profiler
+            if _debug_profiler is not None:
+                _debug_profiler.step()
                 self._debug_profiler_step = getattr(self, "_debug_profiler_step", 0) + 1
-                if self._debug_profiler_step >= self._debug_profiler_stop_step:
+                if self._debug_profiler_step > self._debug_profiler_skip + self._debug_profiler_record:
                     _debug_profiler.stop()
-                    self._debug_step_profiler = None
                     self._debug_profiler_dump_summary(self._debug_profiler_out)
                     lwd_logger.info(
-                        "[Lwd][perf][DEBUG] step-profiler done step=%d out=%s "
+                        "[Lwd][perf][DEBUG] step-profiler done steps=%d out=%s "
                         "loc=step-profiler",
                         self._debug_profiler_step,
                         self._debug_profiler_out,
                     )
+                    self._debug_step_profiler = None
         # #endregion
         return output
 
