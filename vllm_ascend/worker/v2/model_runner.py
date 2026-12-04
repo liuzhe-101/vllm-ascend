@@ -796,82 +796,43 @@ class NPUModelRunner(GPUModelRunner):
                 _debug_npu_v2_total_ms,
             )
             # EXPERIMENT(lwd decode-gap): torch_npu profiler window around real
-            # execute_model steps. Hardcoded: skip 60 steps (prefill + capture
-            # + first decode batch warmup), record 15 steps, dump a chrome
-            # trace plus a kernel-duration summary per device under /root/.
-            # Remove after the measurement round.
+            # execute_model steps. Skips the first SKIP steps (warmup), records
+            # RECORD steps, then dumps to OUTPUT dir (one dir per rank, all
+            # ranks start on the same step to keep traces comparable).
             _debug_profiler = getattr(self, "_debug_step_profiler", None)
             if _debug_profiler is None:
-                skip = 60
-                record = 15
-                out = f"/root/lwd_prof_{self.__class__.__name__}"
-                from torch_npu.profiler import profile, schedule
+                skip = int(os.getenv("VLLM_LWD_DEBUG_PROF_SKIP", "0"))
+                record = int(os.getenv("VLLM_LWD_DEBUG_PROF_RECORD", "0"))
+                out = os.getenv("VLLM_LWD_DEBUG_PROF_OUT")
+                if record > 0 and out:
+                    from torch_npu.profiler import profile, schedule
 
-                self._debug_profiler_skip = skip
-                self._debug_profiler_record = record
-                self._debug_step_profiler = profile(
-                    activities=["CPU", "NPU"],
-                    schedule=schedule(wait=0, warmup=0, active=record, repeat=1),
-                    on_trace_ready=lambda p: p.export_chrome_trace(
-                        os.path.join(out, f"dev{torch.npu.current_device()}.json")
-                    ),
-                )
-                os.makedirs(out, exist_ok=True)
-                self._debug_step_profiler.start()
-                _debug_profiler = self._debug_step_profiler
+                    self._debug_profiler_skip = skip
+                    self._debug_profiler_record = record
+                    self._debug_step_profiler = profile(
+                        activities=["CPU", "NPU"],
+                        schedule=schedule(wait=0, warmup=0, active=record, repeat=1),
+                        on_trace_ready=lambda p: p.export_chrome_trace(
+                            os.path.join(out, f"dev{torch.npu.current_device()}.json")
+                        ),
+                    )
+                    os.makedirs(out, exist_ok=True)
+                    self._debug_step_profiler.start()
+                    _debug_profiler = self._debug_step_profiler
             if _debug_profiler is not None:
                 _debug_profiler.step()
                 self._debug_profiler_step = getattr(self, "_debug_profiler_step", 0) + 1
                 if self._debug_profiler_step > self._debug_profiler_skip + self._debug_profiler_record:
                     _debug_profiler.stop()
-                    self._debug_profiler_dump_summary(out)
                     lwd_logger.info(
                         "[Lwd][perf][DEBUG] step-profiler done steps=%d out=%s "
                         "loc=step-profiler",
                         self._debug_profiler_step,
-                        out,
+                        os.getenv("VLLM_LWD_DEBUG_PROF_OUT", ""),
                     )
                     self._debug_step_profiler = None
         # #endregion
         return output
-
-    def _debug_profiler_dump_summary(self, out: str) -> None:
-        """Aggregate the recorded chrome trace's kernel durations by name.
-
-        EXPERIMENT(lwd decode-gap): compare cloud vs centralized summaries to
-        locate the ~8ms/step device delta. Remove after the measurement round.
-        """
-        import json
-
-        trace_path = os.path.join(out, f"dev{torch.npu.current_device()}.json")
-        try:
-            with open(trace_path, encoding="utf-8") as f:
-                trace = json.load(f)
-        except OSError as exc:
-            lwd_logger.warning("step-profiler summary skipped: %r", exc)
-            return
-        # Key events take effect after stop(); the file may still be writing.
-        aggregated: dict[str, list] = {}
-        for event in trace.get("traceEvents", []):
-            if event.get("cat") not in ("kernel", "Kernel", "npcpu_op"):
-                continue
-            name = event.get("name", "")
-            entry = aggregated.setdefault(name, [0, 0.0])
-            entry[0] += 1
-            entry[1] += float(event.get("dur", 0))
-        summary_path = os.path.join(out, f"dev{torch.npu.current_device()}_summary.txt")
-        with open(summary_path, "w", encoding="utf-8") as f:
-            f.write("total_us  count  kernel\n")
-            for name, (count, total_us) in sorted(
-                aggregated.items(), key=lambda item: -item[1][1]
-            ):
-                f.write(f"{total_us:10.0f} {count:6d}  {name}\n")
-        lwd_logger.info(
-            "[Lwd][perf][DEBUG] step-profiler summary kernels=%d path=%s "
-            "loc=step-profiler",
-            len(aggregated),
-            summary_path,
-        )
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
         """Write draft KV on P, then let D pull the exact allocated cache pages."""
