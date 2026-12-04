@@ -809,6 +809,7 @@ class NPUModelRunner(GPUModelRunner):
 
                 self._debug_profiler_skip = skip
                 self._debug_profiler_record = record
+                self._debug_profiler_out = out
                 self._debug_step_profiler = profile(
                     activities=["CPU", "NPU"],
                     schedule=schedule(wait=0, warmup=0, active=record, repeat=1),
@@ -824,12 +825,12 @@ class NPUModelRunner(GPUModelRunner):
                 self._debug_profiler_step = getattr(self, "_debug_profiler_step", 0) + 1
                 if self._debug_profiler_step > self._debug_profiler_skip + self._debug_profiler_record:
                     _debug_profiler.stop()
-                    self._debug_profiler_dump_summary(out)
+                    self._debug_profiler_dump_summary(self._debug_profiler_out)
                     lwd_logger.info(
                         "[Lwd][perf][DEBUG] step-profiler done steps=%d out=%s "
                         "loc=step-profiler",
                         self._debug_profiler_step,
-                        out,
+                        self._debug_profiler_out,
                     )
                     self._debug_step_profiler = None
         # #endregion
