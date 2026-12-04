@@ -76,6 +76,7 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             self._lwd_hash_token_ids = torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
             self._lwd_hash_placeholder_ids = torch.zeros_like(self._lwd_hash_token_ids)
             self._lwd_hash_step_tokens: int | None = None
+            self._lwd_hash_prompt_rows = False
 
     def bind_engram_inputs(self, engram_inputs: LwdEngramInputs) -> None:
         self.lwd_engram_inputs = engram_inputs
@@ -198,6 +199,8 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         self._lwd_hash_step_tokens = int(view.num_scheduled_tokens.sum())
         self._lwd_hash_prompt_mask.zero_()
         self._lwd_hash_token_ids.zero_()
+        # Host-side prompt-row presence; see publish_hash_forward_context.
+        self._lwd_hash_prompt_rows = False
         if input_ids is not None:
             self._lwd_hash_token_ids[: input_ids.shape[0]].copy_(input_ids)
         if not self._prompt_plan(view):
@@ -211,6 +214,7 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         self._lwd_hash_experts.zero_()
         self._lwd_hash_experts[: batch.shape[0]].copy_(batch)
         self._lwd_hash_prompt_mask[: mask.shape[0]].copy_(mask)
+        self._lwd_hash_prompt_rows = bool(mask.any())
 
     def _stage_window_extras(
         self,
@@ -317,6 +321,12 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             self._lwd_hash_token_ids.zero_()
         elif step_tokens > num_tokens:
             raise ValueError("[LWD] hash real rows exceed model input rows")
+        # Host-side prompt-row flag so graph capture/replay can branch without
+        # a device->host read (any() would force a stream sync, which is
+        # illegal during ACL graph capture).
+        # EXPERIMENT(lwd decode-gap) round 3: consumed by the router to skip
+        # the hash merge on pure-decode steps; remove after the round.
+        context.lwd_hash_has_prompt_rows = bool(self._lwd_hash_prompt_rows)
         context.input_ids = self._lwd_hash_token_ids[:num_tokens]
         context.lwd_hash_expert_ids = self._lwd_hash_experts[:num_tokens]
         context.lwd_hash_prompt_mask = self._lwd_hash_prompt_mask[:num_tokens]
