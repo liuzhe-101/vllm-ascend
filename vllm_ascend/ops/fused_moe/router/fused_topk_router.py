@@ -187,14 +187,11 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                     # merge. On decode-only steps the prompt mask is all-zero,
                     # so the merged table equals the native checkpoint lookup
                     # for every decode row; routing the native path directly
-                    # skips the per-layer tid2eid gather + where merge. The
-                    # flag is a host-side bool published by the assembler
-                    # (never a device read: any() would sync the stream, which
-                    # is illegal during ACL graph capture). Only valid for
-                    # pure-decode measurement runs; remove after the round.
-                    _debug_prompt_any = bool(
-                        getattr(_EXTRA_CTX, "lwd_hash_has_prompt_rows", False)
-                    )
+                    # skips the per-layer tid2eid gather + where merge. Only
+                    # valid for pure-decode measurement runs (prefill rows
+                    # would lose their remote expert IDs); remove after the
+                    # round.
+                    _debug_prompt_any = bool(_EXTRA_CTX.lwd_hash_prompt_mask.any())
                     if _debug_prompt_any:
                         tid2eid_ones = merge_hash_expert_ids(
                             self.tid2eid,
