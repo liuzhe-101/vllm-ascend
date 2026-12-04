@@ -875,7 +875,7 @@ class NPUModelRunner(GPUModelRunner):
             with open(trace_path, encoding="utf-8") as f:
                 trace = json.load(f)
         except (OSError, json.JSONDecodeError) as exc:
-            lwd_logger.warning("step-profiler summary skipped: %r", exc)
+            logger.warning("step-profiler summary skipped: %r", exc)
             return
         # Key events take effect after stop(); the file may still be writing.
         aggregated: dict[str, list] = {}
@@ -886,19 +886,31 @@ class NPUModelRunner(GPUModelRunner):
             entry = aggregated.setdefault(name, [0, 0.0])
             entry[0] += 1
             entry[1] += float(event.get("dur", 0))
-        summary_path = os.path.join(out, f"dev{torch.npu.current_device()}_summary.txt")
-        with open(summary_path, "w", encoding="utf-8") as f:
-            f.write("total_us  count  kernel\n")
-            for name, (count, total_us) in sorted(
-                aggregated.items(), key=lambda item: -item[1][1]
-            ):
-                f.write(f"{total_us:10.0f} {count:6d}  {name}\n")
-        lwd_logger.info(
-            "[Lwd][perf][DEBUG] step-profiler summary kernels=%d path=%s "
-            "loc=step-profiler",
+        top = sorted(aggregated.items(), key=lambda item: -item[1][1])[:25]
+        # Print the top-25 straight into the regular engine log (always
+        # visible, no lwd_logger gating, no file round-trip needed).
+        logger.info(
+            "[step-profiler] dev=%d kernels=%d top25:",
+            torch.npu.current_device(),
             len(aggregated),
-            summary_path,
         )
+        for name, (count, total_us) in top:
+            logger.info(
+                "[step-profiler] %10.0fus %6d  %s",
+                total_us,
+                count,
+                name,
+            )
+        summary_path = os.path.join(out, f"dev{torch.npu.current_device()}_summary.txt")
+        try:
+            with open(summary_path, "w", encoding="utf-8") as f:
+                f.write("total_us  count  kernel\n")
+                for name, (count, total_us) in sorted(
+                    aggregated.items(), key=lambda item: -item[1][1]
+                ):
+                    f.write(f"{total_us:10.0f} {count:6d}  {name}\n")
+        except OSError as exc:
+            logger.warning("step-profiler summary file skipped: %r", exc)
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
         """Write draft KV on P, then let D pull the exact allocated cache pages."""
