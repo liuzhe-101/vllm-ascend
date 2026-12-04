@@ -711,17 +711,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 ready_event = payload.ready_event
                 req_ids = payload.req_ids
                 seqno = self._lwd_next_down_seqno(connection)
-                # EXPERIMENT(lwd decode-gap): skip only the UCX submit (D2H +
-                # network) while keeping the pack kernels, to attribute the
-                # cloud-side device delta between transfer contention and
-                # kernel cost. Remove after the measurement round.
-                if False and connection in self._lwd_early_recv_connections:
-                    lwd_logger.info(
-                        "[Lwd][cloud-worker] DOWN send connection=%s seqno=%d numel=%d",
-                        connection,
-                        seqno,
-                        hidden.numel(),
-                    )
+                if connection in self._lwd_early_recv_connections:
                     lwd_get_data_plane().submit_send(
                         LwdTransferRequest(
                             channel=LwdChannelType.DOWN,
