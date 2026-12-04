@@ -472,7 +472,6 @@ class _ExtraForwardContextProxy:
         "input_ids",
         "lwd_hash_expert_ids",
         "lwd_hash_prompt_mask",
-        "lwd_hash_has_prompt_rows",
     )
 
     def check_extra_attr(self, name: str):
