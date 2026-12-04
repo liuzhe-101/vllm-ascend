@@ -799,8 +799,8 @@ class NPUModelRunner(GPUModelRunner):
             # execute_model steps. Manual start/stop (no schedule state machine:
             # stopping from RECORD state with a schedule deadlocked the engine,
             # losing the trace). Start on step SKIP+1, stop right after step
-            # SKIP+RECORD, export the chrome trace under /root/ and log a
-            # top-25 event table parsed from it. Remove after the round.
+            # SKIP+RECORD, dump the chrome trace inline in on_trace_ready plus a
+            # kernel-duration summary under /root/. Remove after the round.
             _debug_profiler = getattr(self, "_debug_step_profiler", None)
             if _debug_profiler is None:
                 self._debug_profiler_step = getattr(self, "_debug_profiler_step", 0) + 1
@@ -825,9 +825,10 @@ class NPUModelRunner(GPUModelRunner):
                 if self._debug_profiler_step >= self._debug_profiler_stop_step:
                     _debug_profiler.stop()
                     self._debug_step_profiler = None
-                    # torch_npu's profile has no key_averages (CUDA-torch
-                    # API); export the chrome trace and parse it for the
-                    # kernel table instead.
+                    # Primary channel: aggregate straight from the profiler
+                    # object; no file round-trip, always reaches the engine log.
+                    self._debug_profiler_log_key_averages(_debug_profiler)
+                    # Optional deep-dive artifact; failures only warn.
                     try:
                         _debug_profiler.export_chrome_trace(
                             os.path.join(
@@ -837,70 +838,32 @@ class NPUModelRunner(GPUModelRunner):
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("[step-profiler] trace export failed: %r", exc)
-                    self._debug_profiler_log_trace_summary(self._debug_profiler_out)
         # #endregion
         return output
 
-    def _debug_profiler_log_trace_summary(self, out: str) -> None:
-        """Aggregate the exported chrome trace and log the top event table.
+    def _debug_profiler_log_key_averages(self, profiler: Any) -> None:
+        """Log the recorded kernel durations by name via key_averages.
 
-        EXPERIMENT(lwd decode-gap): torch_npu's profile object has no
-        key_averages, so parse the exported chrome trace instead: wait for
-        the async writer, aggregate X events by (cat, name), and print the
-        top 25 into the regular engine log. The trace file stays on disk
-        for perfetto deep dives. Remove after the measurement round.
+        EXPERIMENT(lwd decode-gap): compare cloud vs centralized tables to
+        locate the ~8ms/step device delta. Reads the in-memory profiler
+        table (no file dependency). Remove after the measurement round.
         """
-        import json
-
-        trace_path = os.path.join(out, f"dev{torch.npu.current_device()}.json")
-        # export_chrome_trace returns before its background writer finishes;
-        # poll for a parseable file (a partial JSON fails the load and the
-        # retry waits for the writer; NUL padding at EOF is tolerated).
-        trace = None
-        for _ in range(60):
-            try:
-                with open(trace_path, "rb") as f:
-                    raw = f.read()
-                trace = json.loads(raw.rstrip(b"\x00 \r\n\t"))
-                break
-            except (OSError, ValueError):
-                time.sleep(0.5)
-        if trace is None:
-            logger.warning(
-                "[step-profiler] trace %s not ready after 30s, no event table",
-                trace_path,
-            )
+        rows = []
+        try:
+            averages = profiler.key_averages()
+            for item in averages:
+                device_time = getattr(item, "device_time_total", 0) or getattr(
+                    item, "self_device_time_total", 0
+                )
+                if device_time > 0:
+                    rows.append((device_time, item.count, item.key))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[step-profiler] key_averages failed: %r", exc)
             return
-        if isinstance(trace, dict):
-            events = trace.get("traceEvents", ())
-        else:
-            events = trace if isinstance(trace, list) else ()
-        aggregated: dict[tuple, list] = {}
-        for event in events:
-            if not isinstance(event, dict) or event.get("ph") != "X":
-                continue
-            duration = float(event.get("dur", 0) or 0)
-            if duration <= 0:
-                continue
-            key = (str(event.get("cat", "?")), str(event.get("name", "?")))
-            entry = aggregated.setdefault(key, [0, 0.0])
-            entry[0] += 1
-            entry[1] += duration
-        rows = sorted(aggregated.items(), key=lambda item: -item[1][1])[:25]
-        logger.info(
-            "[step-profiler] dev=%d trace=%s events=%d top25:",
-            torch.npu.current_device(),
-            trace_path,
-            len(aggregated),
-        )
-        for (category, name), (count, total_us) in rows:
-            logger.info(
-                "[step-profiler] %10.0fus %6d  [%s] %s",
-                total_us,
-                count,
-                category,
-                name,
-            )
+        rows.sort(key=lambda row: -row[0])
+        logger.info("[step-profiler] dev=%d kernels=%d top25:", torch.npu.current_device(), len(rows))
+        for device_time, count, name in rows[:25]:
+            logger.info("[step-profiler] %10.0fus %6d  %s", device_time, count, name)
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
         """Write draft KV on P, then let D pull the exact allocated cache pages."""
