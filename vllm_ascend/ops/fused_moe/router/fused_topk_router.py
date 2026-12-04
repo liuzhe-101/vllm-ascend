@@ -183,17 +183,30 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                         "the LWD remote expert table cannot be merged."
                     )
                 if remote_ids is not None:
-                    tid2eid_ones = merge_hash_expert_ids(
-                        self.tid2eid,
-                        _EXTRA_CTX.input_ids,
-                        remote_ids[:, hash_layer_idx],
-                        _EXTRA_CTX.lwd_hash_prompt_mask,
-                    ).to(torch.int32)
-                    input_ids = torch.arange(
-                        remote_ids.shape[0],
-                        device=router_logits.device,
-                        dtype=torch.int64,
-                    )
+                    # EXPERIMENT(lwd decode-gap) round 3: routing out the hash
+                    # merge. On decode-only steps the prompt mask is all-zero,
+                    # so the merged table equals the native checkpoint lookup
+                    # for every decode row; routing the native path directly
+                    # skips the per-layer tid2eid gather + where merge. Only
+                    # valid for pure-decode measurement runs (prefill rows
+                    # would lose their remote expert IDs); remove after the
+                    # round.
+                    _debug_prompt_any = bool(_EXTRA_CTX.lwd_hash_prompt_mask.any())
+                    if _debug_prompt_any:
+                        tid2eid_ones = merge_hash_expert_ids(
+                            self.tid2eid,
+                            _EXTRA_CTX.input_ids,
+                            remote_ids[:, hash_layer_idx],
+                            _EXTRA_CTX.lwd_hash_prompt_mask,
+                        ).to(torch.int32)
+                        input_ids = torch.arange(
+                            remote_ids.shape[0],
+                            device=router_logits.device,
+                            dtype=torch.int64,
+                        )
+                    else:
+                        tid2eid_ones = self.tid2eid.to(torch.int32)
+                        input_ids = _EXTRA_CTX.input_ids
                 else:
                     tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
                 if _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER:
