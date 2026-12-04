@@ -18,6 +18,7 @@
 #
 
 import inspect
+import os
 import time
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
@@ -794,6 +795,42 @@ class NPUModelRunner(GPUModelRunner):
                 _debug_npu_v2_total_ms - _debug_npu_v2_core_ms,
                 _debug_npu_v2_total_ms,
             )
+            # EXPERIMENT(lwd decode-gap): torch_npu profiler window around real
+            # execute_model steps. Skips the first SKIP steps (warmup), records
+            # RECORD steps, then dumps to OUTPUT dir (one dir per rank, all
+            # ranks start on the same step to keep traces comparable).
+            _debug_profiler = getattr(self, "_debug_step_profiler", None)
+            if _debug_profiler is None:
+                skip = int(os.getenv("VLLM_LWD_DEBUG_PROF_SKIP", "0"))
+                record = int(os.getenv("VLLM_LWD_DEBUG_PROF_RECORD", "0"))
+                out = os.getenv("VLLM_LWD_DEBUG_PROF_OUT")
+                if record > 0 and out:
+                    from torch_npu.profiler import profile, schedule
+
+                    self._debug_profiler_skip = skip
+                    self._debug_profiler_record = record
+                    self._debug_step_profiler = profile(
+                        activities=["CPU", "NPU"],
+                        schedule=schedule(wait=0, warmup=0, active=record, repeat=1),
+                        on_trace_ready=lambda p: p.export_chrome_trace(
+                            os.path.join(out, f"dev{torch.npu.current_device()}.json")
+                        ),
+                    )
+                    os.makedirs(out, exist_ok=True)
+                    self._debug_step_profiler.start()
+                    _debug_profiler = self._debug_step_profiler
+            if _debug_profiler is not None:
+                _debug_profiler.step()
+                self._debug_profiler_step = getattr(self, "_debug_profiler_step", 0) + 1
+                if self._debug_profiler_step > self._debug_profiler_skip + self._debug_profiler_record:
+                    _debug_profiler.stop()
+                    lwd_logger.info(
+                        "[Lwd][perf][DEBUG] step-profiler done steps=%d out=%s "
+                        "loc=step-profiler",
+                        self._debug_profiler_step,
+                        os.getenv("VLLM_LWD_DEBUG_PROF_OUT", ""),
+                    )
+                    self._debug_step_profiler = None
         # #endregion
         return output
 
